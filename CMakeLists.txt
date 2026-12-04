@@ -12,6 +12,10 @@ option(TILECPP_SANITIZE
        "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(TILECPP_SANITIZE_THREAD
        "Build with ThreadSanitizer (for later concurrency milestones)" OFF)
+option(TILECPP_BUILD_BENCHMARKS "Build the micro-benchmark executable" ON)
+option(TILECPP_SIMD_EXHAUSTIVE
+       "Run the exhaustive NEON encode check over all 2^32 float32 patterns"
+       OFF)
 
 if(TILECPP_SANITIZE AND TILECPP_SANITIZE_THREAD)
   message(FATAL_ERROR
@@ -89,4 +93,11 @@ target_compile_features(tilecpp PUBLIC cxx_std_23)
 if(TILECPP_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+# ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
+if(TILECPP_BUILD_BENCHMARKS)
+  add_subdirectory(benchmarks)
 endif()

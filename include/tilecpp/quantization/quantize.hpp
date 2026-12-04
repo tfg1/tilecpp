@@ -3,11 +3,13 @@
 /// \file
 /// Generic scalar quantization kernels.
 ///
-/// Three independent axes meet here:
+/// Four independent axes meet here:
 ///  - *numerical* (`NumericalPolicy`, e.g. `e4m3fn`): value encoding/decoding;
 ///  - *layout* (`matrix_view`): owning storage is separate, rows may be padded;
-///  - *execution* (`ExecutionPolicy`, e.g. `sequential`): who runs the rows.
-/// The scaling policy decides how one scale is derived from a row segment.
+///  - *scaling* (`ScalePolicy`): how one scale is derived from a row segment;
+///  - *execution* (`ExecutionPolicy`): who runs the rows and which conversion
+///    backend performs the per-segment arithmetic (`sequential` for the scalar
+///    reference, `sequential_neon` for the NEON backend on AArch64).
 ///
 /// Both kernels are row-parallel by construction: every row has disjoint
 /// output bytes, scale slots and output padding.  That property is what makes
@@ -140,7 +142,9 @@ template <class NumericalPolicy = e4m3fn,
           class ExecutionPolicy = sequential>
   requires numerical_policy<NumericalPolicy> &&
            scale_policy<ScalePolicy, NumericalPolicy> &&
-           execution_policy<ExecutionPolicy>
+           execution_policy<ExecutionPolicy> &&
+           conversion_backend<typename ExecutionPolicy::backend,
+                              NumericalPolicy, ScalePolicy>
 [[nodiscard]] std::expected<void, error> quantize_rows(
     matrix_view<const float> input,
     matrix_view<typename NumericalPolicy::storage_type> output,
@@ -181,21 +185,19 @@ template <class NumericalPolicy = e4m3fn,
     for (std::size_t block = 0; block < blocks; ++block) {
       const std::size_t begin = block * extent;
       const std::size_t length = std::min(extent, columns - begin);
-      const float scale = ScalePolicy::compute(source.subspan(begin, length));
+      const float scale =
+          ExecutionPolicy::backend::template segment_scale<NumericalPolicy,
+                                                           ScalePolicy>(
+              source.subspan(begin, length));
       auto valid = detail::validate_scale_value(scale, "quantize_rows");
       if (!valid) {
         failures[row] = std::move(valid.error());
         return;
       }
       scales[row * blocks + block] = scale;
-      for (std::size_t index = 0; index < length; ++index) {
-        const float value = source[begin + index];
-        // Double division mirrors the Python reference; the cast to float makes
-        // the single-precision rounding point explicit before E4M3 rounding.
-        const float normalized = static_cast<float>(
-            static_cast<double>(value) / static_cast<double>(scale));
-        destination[begin + index] = NumericalPolicy::encode(normalized);
-      }
+      ExecutionPolicy::backend::template quantize_block<NumericalPolicy>(
+          source.subspan(begin, length), destination.subspan(begin, length),
+          scale);
     }
   });
 
@@ -217,7 +219,9 @@ template <class NumericalPolicy = e4m3fn,
           class ExecutionPolicy = sequential>
   requires numerical_policy<NumericalPolicy> &&
            scale_policy<ScalePolicy, NumericalPolicy> &&
-           execution_policy<ExecutionPolicy>
+           execution_policy<ExecutionPolicy> &&
+           conversion_backend<typename ExecutionPolicy::backend,
+                              NumericalPolicy, ScalePolicy>
 [[nodiscard]] std::expected<void, error> dequantize_rows(
     matrix_view<const typename NumericalPolicy::storage_type> input,
     std::span<const float> scales, matrix_view<float> output,
@@ -263,11 +267,9 @@ template <class NumericalPolicy = e4m3fn,
         failures[row] = std::move(valid.error());
         return;
       }
-      for (std::size_t index = 0; index < length; ++index) {
-        const float decoded = NumericalPolicy::decode(source[begin + index]);
-        destination[begin + index] = static_cast<float>(
-            static_cast<double>(decoded) * static_cast<double>(scale));
-      }
+      ExecutionPolicy::backend::template dequantize_block<NumericalPolicy>(
+          source.subspan(begin, length), destination.subspan(begin, length),
+          scale);
     }
   });
 
