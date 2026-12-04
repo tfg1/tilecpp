@@ -744,7 +744,7 @@ The measurements point at four directions where quantization and systems concern
 meet; each has a public reference point to build against.
 
 - **FP8 attention and KV-cache consumers (FlashMLA-style).** Production attention
-  kernels already keep the KV cache in FP8/FP4 (DeepSeek's FlashMLA). Applying
+  kernels already keep the KV cache in FP8/FP4. Applying
   TileCpp's numerical and scaling policies to a KV-cache quantizer, and
   dequantizing on the fly inside an attention kernel, would test per-head and
   per-block scaling and accumulation precision against a real consumer; the
@@ -752,18 +752,16 @@ meet; each has a public reference point to build against.
   micro-benchmark.
 - **Runtime specialization and JIT (DeepJIT-style).** The policy choice is
   compile-time today. A runtime JIT for the numerical/layout/execution combination
-  (DeepSeek's header-only DeepJIT runtime for CUDA and Ascend kernels caches
-  compiled artifacts across processes) could trade setup cost for peak
-  performance, expose the policy axis at run time and keep the same public
-  interface; the open question is where the crossover lies relative to statically
-  compiled policies.
+  could trade setup cost for peak performance, expose the policy axis at run time 
+  and keep the same public interface; the open question is where the crossover lies 
+  relative to statically compiled policies.
 - **Storage-side FP8 and streaming (3FS-style).** With four workers already
   memory-bandwidth-bound, the next bandwidth lever is upstream: store and stream
-  FP8 tensors from a distributed file system (DeepSeek's 3FS) and quantize at the
+  FP8 tensors from a distributed file system and quantize at the
   consumer, then compare end-to-end storage-to-quantized-output bandwidth with
   storing FP32 and compressing on the node.
 - **Quantized selection and sparse attention (DeepSelect-style).** Sparse-attention
-  pipelines run TopK selection over logits (DeepSeek's DeepSelect). Feeding E4M3
+  pipelines run TopK selection over logits. Feeding E4M3
   logits into a TopK kernel is an accuracy/bandwidth study where precision may
   help or hurt ranking fidelity; it also tests whether the numerical-policy
   abstraction holds for a non-elementwise consumer.
@@ -773,11 +771,6 @@ the in-flight window; per-batch error-slot reuse; runtime CPU dispatch and an x8
 SIMD backend; layout policies (column-major, tiled) behind `matrix_view`; finer
 cancellation for very large units; multi-machine measurements and more
 repetitions.
-
-References: DeepSeek 3FS (github.com/deepseek-ai/3fs), DeepJIT
-(github.com/deepseek-ai/DeepJIT), DeepSelect
-(github.com/deepseek-ai/DeepSelect), FlashMLA
-(github.com/deepseek-ai/FlashMLA).
 
 ---
 
