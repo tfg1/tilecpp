@@ -399,8 +399,7 @@ docs/design.md         architecture, numerical specification, measurements
 4. Full kernel and execution measurement matrices (median/p95 cost and
    latency, throughput, tracked peak memory, allocation counts), the
    design-trade-off report and the execution/cancellation demonstration.
-   *(this revision; the optional fused-SwiGLU stretch goal is documented as
-   future work instead of being rushed into the final milestone)*
+   *(this revision)*
 
 ## Regenerating the reference vectors
 
