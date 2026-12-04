@@ -1,19 +1,24 @@
 # Benchmarks
 
-This directory contains the milestone-2 micro-benchmark for the proposal's
-first measurement: **generic SIMD versus a directly specialized SIMD
-implementation**. The full milestone-4 benchmark harness (worker counts,
-sender/coroutine comparison, p50/p95 latency, peak memory, allocation counts)
-is not part of this revision.
+This directory contains two deterministic benchmarks:
+
+- the milestone-2 kernel benchmark, **generic SIMD versus a directly
+  specialized SIMD implementation** (the proposal's first measurement);
+- the milestone-3 execution comparison, **sequential versus sender pipeline
+  versus coroutine task** on identical numerical work, varying shape, work-unit
+  size, worker count and batches in flight, and reporting throughput,
+  median/p95 batch latency and allocation counts.
+
+The full milestone-4 benchmark matrix and report (peak memory, the complete
+sweep, design trade-off analysis) are not part of this revision.
 
 ## Files
 
-- `bench.cpp` — deterministic benchmark driver. It measures the scalar
-  reference backend, the policy-parameterized generic SIMD backend and (on
-  AArch64) a hand-specialized NEON baseline. It reports per-element cost,
-  p10–p90 spread and effective throughput, checks the proposal target
-  (generic within 1.10x of specialized) and measures the cost of unaligned row
-  pointers.
+- `bench.cpp` — kernel benchmark driver. It measures the scalar reference
+  backend, the policy-parameterized generic SIMD backend and (on AArch64) a
+  hand-specialized NEON baseline. It reports per-element cost, p10–p90 spread
+  and effective throughput, checks the proposal target (generic within 1.10x
+  of specialized) and measures the cost of unaligned row pointers.
 - `specialized_neon.hpp` — the hand-specialized baseline. It is **not part of
   the public API** and exists only to measure the cost of the generic
   structure: per-row scaling, contiguous rows, fixed 32-column chunks, minimal
@@ -21,6 +26,10 @@ is not part of this revision.
   rounding points exactly, so the comparison does not trade numerical rules for
   speed. `bench.cpp` verifies bit-identical outputs against the generic SIMD
   path before timing.
+- `async_bench.cpp` — execution-comparison driver. It replaces the global
+  allocation functions to count every heap allocation made during a run,
+  measures sequential/sender/coroutine execution of the same per-row E4M3FN
+  quantization, and verifies bit-identical bytes and scales before timing.
 
 ## Method
 
@@ -43,12 +52,16 @@ cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DTILECPP_WERROR=ON
 cmake --build build-release
 ./build-release/benchmarks/tilecpp_bench
+./build-release/benchmarks/tilecpp_async_bench
 # or: cmake --build build-release --target tilecpp_bench_run
+#     cmake --build build-release --target tilecpp_async_bench_run
 ```
 
-Use a Release build: the executable prints a warning when built without
-optimization. The workload fits comfortably in memory (largest shape is
-512x4096 floats, about 10 MB of traffic per call).
+Use a Release build: both executables print a warning when built without
+optimization. The kernel workload fits comfortably in memory (largest shape is
+512x4096 floats, about 10 MB of traffic per call). The execution comparison
+uses four batches of up to 2.1M elements and needs no input files; the first
+CMake configure downloads the pinned stdexec archive.
 
 ## Workload
 
@@ -108,6 +121,103 @@ Worst-case unaligned/aligned ratio: 1.021 (second run: 1.012), i.e. within the
 run-to-run noise. The library therefore keeps the unaligned-load path and does
 not add an aligned owning buffer.
 
+## Execution comparison (milestone 3)
+
+### Method
+
+`async_bench.cpp` compares three execution policies on the same per-row E4M3FN
+quantization:
+
+- **sequential** — the reference batch path, work units one after another;
+- **sender** — one stdexec sender pipeline per batch on a fixed-size CPU
+  thread pool (`exec::static_thread_pool`);
+- **coroutine** — one `stdexec::task` per batch that `co_await`s the same three
+  stage senders.
+
+All modes use the best conversion backend available in the build
+(`vectorized_sequential`: NEON on AArch64, the scalar reference elsewhere), so
+the numerical work is identical and the comparison isolates execution overhead.
+Before timing, the driver warms the CPU, the pool and both asynchronous code
+paths for about 300 ms so the first case is not measured during frequency ramp.
+
+The benchmark varies matrix shape, rows per work unit, worker count and batches
+in flight:
+
+| parameter | values |
+|-----------|--------|
+| shape | 128x256, 256x1024, 512x4096 |
+| rows per work unit | 1, 8, 32 |
+| workers | 1, 2, 4 |
+| batches in flight | 1, 4 |
+| batches per sample | 4 |
+| warm-up / timed samples | 3 / 15 |
+
+Before any timing the driver verifies that sequential, sender and coroutine
+produce bit-identical quantized bytes and scales. Batch creation and input
+filling happen before the timed region; only `run_batches` is measured. Each
+timed round runs all three modes with a rotating order, so drift and thermal
+effects do not systematically favour one mode.
+
+- **Throughput** counts input (4 B), output (1 B) and scale (4 B per row) moved
+  by the batches, divided by the measured wall time.
+- **Batch latency** runs from operation start to terminal completion; batches
+  waiting for an in-flight slot are excluded from their own latency, while wall
+  time and throughput include the wait.
+- **Allocations per batch** come from a benchmark-local global allocation
+  replacement, so they include stdexec operation states, coroutine frames,
+  pipeline nodes, the runner's slots and the kernel's per-call error slots.
+  Batch construction and input filling are excluded.
+- The coroutine-overhead target from the proposal (**coroutine within 10% of
+  the equivalent sender pipeline for sufficiently large tasks**) is checked on
+  the 512x4096 workload with unit sizes 8 and 32 and reported whether it passes
+  or misses.
+
+### Results (milestone 3)
+
+One representative run, Release, Apple M1 MacBook Air (macOS 27, Apple clang
+21.0.0, 8 hardware threads), 2026-12-04. Unit size 8 rows, four batches in
+flight:
+
+| shape    | sequential median ms | sender w=4 median ms | coroutine w=4 median ms | sender w=4 / sequential (throughput) | coroutine / sender |
+|----------|----------------------|----------------------|-------------------------|--------------------------------------|---------------------|
+| 128x256  | 0.026                | 0.066                | 0.069                   | 1.27                                 | 0.949               |
+| 256x1024 | 0.198                | 0.255                | 0.253                   | 2.35                                 | 1.032               |
+| 512x4096 | 1.509                | 1.672                | 1.670                   | 2.67                                 | 1.010               |
+
+Coroutine-overhead target (coroutine throughput ≥ 0.91x the equivalent sender
+pipeline, i.e. within 10%):
+
+| case | coroutine/sender throughput | verdict |
+|------|------------------------------|---------|
+| 512x4096, unit 8, 4 workers, in flight 4 | 1.010 | pass |
+| 512x4096, unit 32, 4 workers, in flight 4 | 1.043 | pass |
+
+Repeat runs produced 0.948–1.019 on these cases. The coroutine adds 23
+allocations per batch over the sender pipeline (one task frame and its await
+machinery), independent of task size.
+
+Sender throughput relative to the sequential baseline at unit size 8 / four
+batches in flight:
+
+| shape    | 1 worker | 2 workers | 4 workers |
+|----------|----------|-----------|-----------|
+| 128x256  | 0.86     | 1.28      | 1.28      |
+| 256x1024 | 0.97     | 1.68      | 2.34      |
+| 512x4096 | 0.80     | 1.89      | 2.76      |
+
+One worker loses to sequential (scheduling/allocations without extra
+parallelism); two to four workers win from 256x1024 upward; 32K elements is the
+crossover region. Scaling from 2 to 4 workers is sublinear (large case:
+12.8 → 18.4 GB/s), consistent with memory-bandwidth and dispatch limits. Work
+unit size mainly controls per-batch allocations: at 512x4096 with four workers,
+allocations per batch are 517.5 (unit 1), 69.5 (unit 8) and 21.5 (unit 32) for
+the sender, with coroutine adding 23 in each case; throughput at that size is
+flat within run-to-run noise.
+
+Detailed tables, method notes and limitations are in
+[docs/design.md](../docs/design.md#10-execution-comparison-milestone-3).
+
+
 ## Interpretation and limitations
 
 The remaining generic gap is the generic machinery the specialized baseline
@@ -117,8 +227,10 @@ slots, span construction and per-segment policy/backend calls. It is visible at
 2.1M elements (1.013, 1.006). Double-precision division is used by both
 implementations, so it is not a source of difference.
 
-These are single-machine, single-threaded numbers from a laptop without CPU
-pinning or thermal control; ratios are more meaningful than absolute numbers.
-Milestone 4 will add the larger matrix (worker counts, sender vs coroutine
-pipeline, latency percentiles, peak memory, allocations) specified by the
-proposal.
+The kernel numbers are single-machine, single-threaded measurements from a
+laptop without CPU pinning or thermal control; ratios are more meaningful than
+absolute numbers. The execution comparison adds concurrency, but it is likewise
+one machine and one focused matrix: it identifies scaling and overhead trends,
+not a portable performance claim. Milestone 4 will add the complete matrix,
+peak-memory measurement, the design-trade-off report and the fused SwiGLU
+stretch goal.

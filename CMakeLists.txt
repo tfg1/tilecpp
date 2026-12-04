@@ -1,6 +1,40 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(tilecpp VERSION 0.1.0 LANGUAGES CXX)
+project(tilecpp VERSION 0.3.0 LANGUAGES CXX)
+
+# ---------------------------------------------------------------------------
+# Pinned third-party dependency: NVIDIA stdexec (sender/receiver, C++26 model)
+# ---------------------------------------------------------------------------
+#
+# stdexec is header-only and Apache-2.0 (with the LLVM exception).  It is
+# fetched at configure time from an immutable commit archive and verified
+# against a SHA-256 digest, so a clean clone configures reproducibly without a
+# moving tag.  The commit is recorded here and in third_party/stdexec/README.md.
+# Its own CMake project is intentionally not used: stdexec's build downloads
+# additional tooling, while TileCpp only needs its public headers.
+include(FetchContent)
+
+set(TILECPP_STDEXEC_COMMIT "fc5937a544db908edbde37c9aa67b8d308e6a788")
+set(TILECPP_STDEXEC_URL
+    "https://github.com/NVIDIA/stdexec/archive/${TILECPP_STDEXEC_COMMIT}.tar.gz")
+set(TILECPP_STDEXEC_SHA256
+    "bf8d959b291287a33b83bf7b05c98ad2c22096f4f5f05db0d105f0a3012d6b2f")
+
+message(STATUS "TileCpp: fetching pinned stdexec ${TILECPP_STDEXEC_COMMIT}")
+FetchContent_Declare(
+  stdexec
+  URL "${TILECPP_STDEXEC_URL}"
+  URL_HASH "SHA256=${TILECPP_STDEXEC_SHA256}"
+  # A nonexistent source subdirectory prevents FetchContent from adding
+  # stdexec's own CMake project, which downloads extra build tooling.
+  SOURCE_SUBDIR cmake/tilecpp-does-not-use-stdexec-cmake)
+FetchContent_MakeAvailable(stdexec)
+
+add_library(tilecpp_stdexec INTERFACE)
+target_include_directories(tilecpp_stdexec SYSTEM
+  INTERFACE "${stdexec_SOURCE_DIR}/include")
+target_compile_features(tilecpp_stdexec INTERFACE cxx_std_23)
+
 
 # ---------------------------------------------------------------------------
 # Options
@@ -86,6 +120,7 @@ target_include_directories(tilecpp PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 target_compile_features(tilecpp PUBLIC cxx_std_23)
+target_link_libraries(tilecpp PUBLIC tilecpp_stdexec)
 
 # ---------------------------------------------------------------------------
 # Tests
