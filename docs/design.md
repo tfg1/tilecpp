@@ -51,10 +51,6 @@ Milestone 4 completes the project:
   (`examples/tilecpp_demo.cpp`);
 - committed raw measurement output under `benchmarks/results/`.
 
-The optional fused-SwiGLU stretch goal was not implemented; it is documented
-precisely as future work in the report (§8) instead of being added in the final
-milestone.
-
 ## 2. Layers
 
 ```text
@@ -1066,10 +1062,6 @@ all 74 cases complete with zero TSan warnings.
   operation state up front, peak memory scales with the number of submitted
   batches, not with the in-flight limit. A streaming admission policy would
   bound memory by the window (future work).
-- **The optional fused-SwiGLU stretch goal is not implemented.** It is
-  specified as future work in `docs/report.md` §8, with the test and
-  measurement work it would require, rather than being added at the end of the
-  final milestone.
 
 ## 14. Milestone plan
 
@@ -1085,8 +1077,7 @@ all 74 cases complete with zero TSan warnings.
 4. **Milestone 4:** full kernel and execution matrices (median/p95 cost and
    latency, throughput, tracked peak memory, allocation counts),
    design-trade-off report, execution/cancellation demonstration and committed
-   measurement output. The optional fused-SwiGLU stretch goal is documented as
-   future work instead. *(this revision)*
+   measurement output. *(this revision)*
 
 ## 15. Reproducing results
 

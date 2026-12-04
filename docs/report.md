@@ -692,10 +692,9 @@ ratios by at most 0.008.
   comparison isolates scheduling. All measurements are single-machine,
   unpinned laptop measurements; they identify trends, not portable absolute
   performance.
-- **Fused SwiGLU is not implemented.** The proposal lists it as an optional
-  stretch goal. It is documented as future work in §8 rather than rushed into
-  the final milestone; the required matrix, report and demonstration were the
-  priority before the presentations.
+- **Optional stretch goal not pursued.** The proposal's optional fused-SwiGLU
+  stretch goal was not pursued; the final milestone prioritised the required
+  kernel and execution matrices, the report and the demonstration.
 
 ---
 
@@ -741,27 +740,44 @@ cancellation while a child is genuinely in flight.
 
 ## 8. Future work
 
-- **Fused SwiGLU (proposal stretch goal, not implemented).** A fused kernel
-  would apply the SwiGLU activation `silu(gate) * up` to two FP8 inputs and
-  quantize the result, avoiding an intermediate dequantized buffer. Doing it
-  properly needs: an explicit numerical specification and a Python reference
-  for the fused operation; scalar and NEON implementations with the same
-  rounding points; tests against the reference including saturation,
-  subnormals and special values; a measurement against the unfused pipeline;
-  and a decision about the scaling policy of the output. It was left out of the
-  final milestone to protect the required matrix, report and demonstration
-  before the course presentations.
-- **Streaming batch admission** to bound peak memory by the in-flight window
-  instead of the number of submitted batches.
-- **Per-batch error-slot reuse** (or a small-vector) to remove the per-unit
-  allocation that dominates small unit sizes.
-- **Runtime CPU dispatch** and an x86 SIMD backend; the backend contract is
-  already the only thing a new architecture needs to implement.
-- **Layout policies** (column-major, tiled) behind `matrix_view`, and a
-  comparison with `std::mdspan`.
-- **Finer cancellation**, such as a mid-kernel check for very large units.
-- **Multi-machine measurements** and more repetitions to reduce the laptop
-  noise quantified in §5.5.
+The measurements point at four directions where quantization and systems concerns
+meet; each has a public reference point to build against.
+
+- **FP8 attention and KV-cache consumers (FlashMLA-style).** Production attention
+  kernels already keep the KV cache in FP8/FP4 (DeepSeek's FlashMLA). Applying
+  TileCpp's numerical and scaling policies to a KV-cache quantizer, and
+  dequantizing on the fly inside an attention kernel, would test per-head and
+  per-block scaling and accumulation precision against a real consumer; the
+  deliverable is an accuracy and decode-bandwidth comparison, not just a kernel
+  micro-benchmark.
+- **Runtime specialization and JIT (DeepJIT-style).** The policy choice is
+  compile-time today. A runtime JIT for the numerical/layout/execution combination
+  (DeepSeek's header-only DeepJIT runtime for CUDA and Ascend kernels caches
+  compiled artifacts across processes) could trade setup cost for peak
+  performance, expose the policy axis at run time and keep the same public
+  interface; the open question is where the crossover lies relative to statically
+  compiled policies.
+- **Storage-side FP8 and streaming (3FS-style).** With four workers already
+  memory-bandwidth-bound, the next bandwidth lever is upstream: store and stream
+  FP8 tensors from a distributed file system (DeepSeek's 3FS) and quantize at the
+  consumer, then compare end-to-end storage-to-quantized-output bandwidth with
+  storing FP32 and compressing on the node.
+- **Quantized selection and sparse attention (DeepSelect-style).** Sparse-attention
+  pipelines run TopK selection over logits (DeepSeek's DeepSelect). Feeding E4M3
+  logits into a TopK kernel is an accuracy/bandwidth study where precision may
+  help or hurt ranking fidelity; it also tests whether the numerical-policy
+  abstraction holds for a non-elementwise consumer.
+
+Smaller engineering follow-ups: streaming batch admission to bound peak memory by
+the in-flight window; per-batch error-slot reuse; runtime CPU dispatch and an x86
+SIMD backend; layout policies (column-major, tiled) behind `matrix_view`; finer
+cancellation for very large units; multi-machine measurements and more
+repetitions.
+
+References: DeepSeek 3FS (github.com/deepseek-ai/3fs), DeepJIT
+(github.com/deepseek-ai/DeepJIT), DeepSelect
+(github.com/deepseek-ai/DeepSelect), FlashMLA
+(github.com/deepseek-ai/FlashMLA).
 
 ---
 
