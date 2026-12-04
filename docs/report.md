@@ -318,9 +318,10 @@ tracked peak heap memory and heap allocation counts.
 
 Matrix: 3 shapes × 3 unit sizes (1, 8, 32 rows per unit) × 4 worker counts
 (1, 2, 4, 8) × 4 in-flight limits (1, 2, 4, 8) × 3 modes, using per-row scaling
-and the NEON backend. Sequential execution does not depend on the in-flight
-limit or worker count, so it is recorded once per (shape, unit) as a baseline.
-The run contains **36 sequential baselines and 288 asynchronous cases**.
+and the NEON backend. Sequential execution does not depend on the in-flight limit or worker count.
+The table nevertheless keeps one sequential row per worker group so each block
+is self-contained; those rows are identical across groups, and together with
+the 288 asynchronous cases they give **324 case rows** (36 + 288).
 
 Procedure: 8 batches per sample, 3 warm-up samples per case, 15 timed samples;
 each timed round runs sequential, sender and coroutine with a rotating order.

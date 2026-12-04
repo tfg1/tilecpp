@@ -669,9 +669,10 @@ The measurement is deterministic in its inputs and its sample structure:
   case; each timed round runs sequential, sender and coroutine with a rotating
   order, so drift and thermal effects do not systematically favour one mode.
 
-Sequential execution does not depend on the worker count or in-flight limit, so
-it is recorded once per (shape, unit size) as a baseline. The matrix therefore
-contains 36 sequential baselines and 288 asynchronous cases.
+Sequential execution does not depend on the worker count or in-flight limit.
+The table nevertheless keeps one sequential row per worker group so each block
+is self-contained; those rows are identical across groups, and together with
+the 288 asynchronous cases the matrix contains 324 case rows (36 + 288).
 
 Throughput counts the input (4 B), output (1 B) and scale (4 B per row) moved by
 the submitted batches and divides by the measured wall time. Batch latency is
