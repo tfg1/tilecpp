@@ -1,4 +1,4 @@
-/// TileCpp milestone-2 micro-benchmark: generic SIMD versus specialized SIMD.
+/// TileCpp milestone-4 kernel matrix: generic SIMD versus specialized SIMD.
 ///
 /// Compares, for identical numerical work:
 ///  - the scalar reference backend (`sequential`), as a baseline;
@@ -6,13 +6,16 @@
 ///  - a hand-specialized NEON implementation used only as a benchmark baseline
 ///    (`benchmarks/specialized_neon.hpp`, not part of the public API).
 ///
-/// Each case uses deterministic seeded inputs, warm-up calls and repeated timed
-/// samples; it reports per-element cost, spread (p10..p90) and effective
-/// throughput.  Implementations within a case are sampled round-robin, so a
-/// transient slow period or thermal drift affects all of them similarly instead
-/// of biasing whichever implementation ran last.  The per-row specialized
-/// comparison is checked against the proposal target (generic execution time
-/// within 1.10x of specialized).
+/// The matrix covers the three representative shapes, both scaling policies
+/// (per-row and per-block with extents 32, 128 and 512) and both operations
+/// (quantize and dequantize).  Each case uses deterministic seeded inputs,
+/// warm-up calls and repeated timed samples; it reports median and p95
+/// per-element cost, the p10..p90 spread and effective throughput.
+/// Implementations within a case are sampled round-robin, so a transient slow
+/// period or thermal drift affects all of them similarly instead of biasing
+/// whichever implementation ran last.  Every generic/specialized pair is
+/// checked against the proposal target (generic execution time within 1.10x of
+/// specialized).
 ///
 /// Build in Release for meaningful numbers:
 ///   cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -55,7 +58,7 @@ using tilecpp::per_row_scale;
 using tilecpp::sequential;
 
 constexpr int warmup_calls = 5;
-constexpr int timed_samples = 11;
+constexpr int timed_samples = 21;
 constexpr double minimum_sample_ns = 30.0e6;
 constexpr double proposal_ratio_target = 1.10;
 constexpr std::uint64_t input_seed = 20261204;
@@ -79,6 +82,7 @@ struct TimedOperation {
 
 struct Measurement {
   double median_ns_per_element = 0.0;
+  double p95_ns_per_element = 0.0;
   double low_ns_per_element = 0.0;
   double high_ns_per_element = 0.0;
   double throughput_gbps = 0.0;
@@ -87,6 +91,7 @@ struct Measurement {
 struct Ratio {
   const char* operation;
   const char* shape;
+  const char* policy;
   double generic_over_specialized;
 };
 
@@ -147,6 +152,19 @@ template <class T>
   return *view;
 }
 
+/// Nearest-rank percentile of a sample vector.
+[[nodiscard]] double percentile(std::vector<double> values, double fraction) {
+  if (values.empty()) {
+    return 0.0;
+  }
+  std::sort(values.begin(), values.end());
+  const double index =
+      std::ceil(fraction * static_cast<double>(values.size())) - 1.0;
+  const auto clamped = static_cast<std::size_t>(
+      std::max(0.0, std::min(index, static_cast<double>(values.size() - 1))));
+  return values[clamped];
+}
+
 /// Warms up every operation, then samples them round-robin.
 ///
 /// All operations in a group process the same element count and move the same
@@ -191,13 +209,11 @@ template <class T>
   measurements.reserve(operations.size());
   for (auto& operation_samples : samples) {
     std::sort(operation_samples.begin(), operation_samples.end());
-    const std::size_t count = operation_samples.size();
     Measurement measurement;
-    measurement.median_ns_per_element = operation_samples[count / 2];
-    measurement.low_ns_per_element = operation_samples[static_cast<std::size_t>(
-        static_cast<double>(count - 1) * 0.1)];
-    measurement.high_ns_per_element = operation_samples[static_cast<std::size_t>(
-        static_cast<double>(count - 1) * 0.9)];
+    measurement.median_ns_per_element = percentile(operation_samples, 0.50);
+    measurement.p95_ns_per_element = percentile(operation_samples, 0.95);
+    measurement.low_ns_per_element = percentile(operation_samples, 0.10);
+    measurement.high_ns_per_element = percentile(operation_samples, 0.90);
     measurement.throughput_gbps =
         bytes_per_call /
         (measurement.median_ns_per_element * elements);
@@ -213,11 +229,12 @@ void print_measurement(const char* operation, const Shape& shape,
   const double spread_percent =
       (measurement.high_ns_per_element - measurement.low_ns_per_element) /
       measurement.median_ns_per_element * 100.0;
-  std::printf("%-2s %-6s %5zux%-5zu %-18s %-13.*s %8.3f %8.1f %8.2f\n",
+  std::printf("%-2s %-6s %5zux%-5zu %-18s %-13.*s %8.3f %8.3f %8.1f %8.2f\n",
               operation, shape.label, shape.rows, shape.columns,
               timed.implementation, static_cast<int>(policy_label.size()),
               policy_label.data(), measurement.median_ns_per_element,
-              spread_percent, measurement.throughput_gbps);
+              measurement.p95_ns_per_element, spread_percent,
+              measurement.throughput_gbps);
 }
 
 template <class ScalePolicy, class ExecutionPolicy>
@@ -249,20 +266,40 @@ template <class ScalePolicy, class ExecutionPolicy>
 }
 
 #if defined(__aarch64__)
+/// Extent passed to the specialized baseline: 0 means one segment per row.
+template <class ScalePolicy>
+struct specialized_extent_for;
+
+template <>
+struct specialized_extent_for<per_row_scale<e4m3fn>> {
+  static constexpr std::size_t value = 0;
+};
+
+template <std::size_t Extent>
+struct specialized_extent_for<per_block_scale<e4m3fn, Extent>> {
+  static constexpr std::size_t value = Extent;
+};
+
+template <class ScalePolicy>
+constexpr std::size_t specialized_extent =
+    specialized_extent_for<ScalePolicy>::value;
+
 /// Verifies that the benchmark-only specialized implementation produces
 /// bit-identical quantized bytes, scales and dequantized floats.
+template <class ScalePolicy>
 void validate_specialized(const Shape& shape) {
   const std::size_t rows = shape.rows;
   const std::size_t columns = shape.columns;
   const std::size_t elements = rows * columns;
+  const std::size_t blocks = ScalePolicy::block_count(columns);
   owning_buffer<float> input(elements);
   fill_input(input, input_seed);
   const auto input_view = make_view<const float>(input.span(), rows, columns);
 
   owning_buffer<std::uint8_t> generic_bytes(elements);
   owning_buffer<std::uint8_t> specialized_bytes(elements);
-  owning_buffer<float> generic_scales(rows);
-  owning_buffer<float> specialized_scales(rows);
+  owning_buffer<float> generic_scales(rows * blocks);
+  owning_buffer<float> specialized_scales(rows * blocks);
   owning_buffer<float> generic_floats(elements);
   owning_buffer<float> specialized_floats(elements);
   const auto generic_output =
@@ -270,11 +307,11 @@ void validate_specialized(const Shape& shape) {
   const auto generic_dequantized =
       make_view<float>(generic_floats.span(), rows, columns);
 
-  tilecpp_bench::specialized::quantize_per_row(
+  tilecpp_bench::specialized::quantize_per_block<specialized_extent<ScalePolicy>>(
       input.span().data(), specialized_bytes.data(), specialized_scales.data(),
       rows, columns);
   const auto quantized =
-      tilecpp::quantize_rows<e4m3fn, per_row_scale<e4m3fn>,
+      tilecpp::quantize_rows<e4m3fn, ScalePolicy,
                              tilecpp::vectorized_sequential>(
           input_view, generic_output, generic_scales.span());
   if (!quantized) {
@@ -285,18 +322,19 @@ void validate_specialized(const Shape& shape) {
       fail("specialized quantizer differs from generic SIMD");
     }
   }
-  for (std::size_t row = 0; row < rows; ++row) {
-    if (std::bit_cast<std::uint32_t>(generic_scales[row]) !=
-        std::bit_cast<std::uint32_t>(specialized_scales[row])) {
+  for (std::size_t index = 0; index < rows * blocks; ++index) {
+    if (std::bit_cast<std::uint32_t>(generic_scales[index]) !=
+        std::bit_cast<std::uint32_t>(specialized_scales[index])) {
       fail("specialized scale differs from generic SIMD");
     }
   }
 
-  tilecpp_bench::specialized::dequantize_per_row(
+  tilecpp_bench::specialized::dequantize_per_block<
+      specialized_extent<ScalePolicy>>(
       specialized_bytes.data(), specialized_scales.data(),
       specialized_floats.data(), rows, columns);
   const auto dequantized =
-      tilecpp::dequantize_rows<e4m3fn, per_row_scale<e4m3fn>,
+      tilecpp::dequantize_rows<e4m3fn, ScalePolicy,
                                tilecpp::vectorized_sequential>(
           generic_output, generic_scales.span(), generic_dequantized);
   if (!dequantized) {
@@ -312,10 +350,6 @@ void validate_specialized(const Shape& shape) {
       fail("specialized dequantizer differs from generic SIMD");
     }
   }
-  std::printf(
-      "validation: specialized and generic SIMD outputs are bit-identical "
-      "(%s)\n",
-      shape.label);
 }
 #endif  // defined(__aarch64__)
 
@@ -327,7 +361,6 @@ void benchmark_policy(const Shape& shape, std::string_view policy_label,
   const std::size_t columns = shape.columns;
   const std::size_t elements = rows * columns;
   const std::size_t blocks = ScalePolicy::block_count(columns);
-  constexpr bool per_row = std::is_same_v<ScalePolicy, per_row_scale<e4m3fn>>;
 
   owning_buffer<float> input(elements);
   fill_input(input, input_seed);
@@ -367,24 +400,23 @@ void benchmark_policy(const Shape& shape, std::string_view policy_label,
              quantized_input, scales.span(), dequantized_view)});
   }
 #if defined(__aarch64__)
-  if constexpr (per_row) {
-    quantize_operations.push_back(
-        {"specialized-simd",
-         [&input, &quantized_bytes, &scales, rows, columns]() {
-           tilecpp_bench::specialized::quantize_per_row(
-               input.span().data(), quantized_bytes.data(), scales.data(), rows,
-               columns);
-         }});
-    dequantize_operations.push_back(
-        {"specialized-simd",
-         [&quantized_bytes, &scales, &dequantized, rows, columns]() {
-           tilecpp_bench::specialized::dequantize_per_row(
-               quantized_bytes.data(), scales.data(), dequantized.data(), rows,
-               columns);
-         }});
-  }
+  quantize_operations.push_back(
+      {"specialized-simd",
+       [&input, &quantized_bytes, &scales, rows, columns]() {
+         tilecpp_bench::specialized::quantize_per_block<
+             specialized_extent<ScalePolicy>>(
+             input.span().data(), quantized_bytes.data(), scales.data(), rows,
+             columns);
+       }});
+  dequantize_operations.push_back(
+      {"specialized-simd",
+       [&quantized_bytes, &scales, &dequantized, rows, columns]() {
+         tilecpp_bench::specialized::dequantize_per_block<
+             specialized_extent<ScalePolicy>>(
+             quantized_bytes.data(), scales.data(), dequantized.data(), rows,
+             columns);
+       }});
 #else
-  (void)per_row;
   (void)ratios;
 #endif
 
@@ -402,24 +434,20 @@ void benchmark_policy(const Shape& shape, std::string_view policy_label,
   }
 
 #if defined(__aarch64__)
-  if constexpr (per_row) {
-    if (tilecpp::native_simd_available) {
-      constexpr std::size_t scalar_index = 0;
-      constexpr std::size_t generic_index = 1;
-      const std::size_t specialized_index = quantize_operations.size() - 1;
-      (void)scalar_index;
-      ratios.push_back({"quantize", shape.label,
-                        quantize_measurements[generic_index]
-                                .median_ns_per_element /
-                            quantize_measurements[specialized_index]
-                                .median_ns_per_element});
-      ratios.push_back({"dequantize", shape.label,
-                        dequantize_measurements[generic_index]
-                                .median_ns_per_element /
-                            dequantize_measurements[specialized_index]
-                                .median_ns_per_element});
-    }
+  if (tilecpp::native_simd_available) {
+    constexpr std::size_t generic_index = 1;
+    const std::size_t specialized_index = quantize_operations.size() - 1;
+    ratios.push_back(
+        {"quantize", shape.label, policy_label.data(),
+         quantize_measurements[generic_index].median_ns_per_element /
+             quantize_measurements[specialized_index].median_ns_per_element});
+    ratios.push_back(
+        {"dequantize", shape.label, policy_label.data(),
+         dequantize_measurements[generic_index].median_ns_per_element /
+             dequantize_measurements[specialized_index].median_ns_per_element});
   }
+#else
+  (void)policy_label;
 #endif
 }
 
@@ -481,7 +509,7 @@ void alignment_experiment() {
 
 int main() {
   std::printf(
-      "TileCpp milestone-2 benchmark: generic SIMD vs specialized SIMD\n");
+      "TileCpp milestone-4 kernel matrix: generic SIMD vs specialized SIMD\n");
 #if defined(NDEBUG)
   std::printf("build: optimized (NDEBUG defined)\n");
 #else
@@ -497,11 +525,12 @@ int main() {
               __GNUC_PATCHLEVEL__);
 #endif
   std::printf(
-      "method: %d warm-up calls, %d interleaved samples, ~%.0f ms per sample\n\n",
+      "method: %d warm-up calls, %d interleaved samples, ~%.0f ms per sample; "
+      "p95 is the nearest-rank 95th percentile of the per-element samples\n\n",
       warmup_calls, timed_samples, minimum_sample_ns / 1.0e6);
   std::printf(
-      "%-2s %-6s %11s %-18s %-13s %8s %8s %8s\n", "op", "shape", "size",
-      "implementation", "scaling", "ns/elem", "spread%", "GB/s");
+      "%-2s %-6s %11s %-18s %-13s %8s %8s %8s %8s\n", "op", "shape", "size",
+      "implementation", "scaling", "median", "p95", "spread%", "GB/s");
 
   std::vector<Ratio> ratios;
   for (const Shape& shape : shapes) {
@@ -513,14 +542,20 @@ int main() {
     benchmark_policy<per_block_scale<e4m3fn, 512>>(shape, "per-block-512",
                                                    ratios);
 #if defined(__aarch64__)
-    validate_specialized(shape);
+    validate_specialized<per_row_scale<e4m3fn>>(shape);
+    validate_specialized<per_block_scale<e4m3fn, 32>>(shape);
+    validate_specialized<per_block_scale<e4m3fn, 128>>(shape);
+    validate_specialized<per_block_scale<e4m3fn, 512>>(shape);
+    std::printf("validation: specialized and generic SIMD outputs are "
+                "bit-identical (%s, all scaling policies)\n",
+                shape.label);
 #endif
   }
 
   alignment_experiment();
 
   std::printf(
-      "\nper-row generic-SIMD / specialized-SIMD ratios "
+      "\ngeneric-SIMD / specialized-SIMD execution-time ratios "
       "(proposal target: <= %.2f)\n",
       proposal_ratio_target);
   if (ratios.empty()) {
@@ -530,13 +565,15 @@ int main() {
   for (const Ratio& ratio : ratios) {
     const bool within = ratio.generic_over_specialized <= proposal_ratio_target;
     all_within_target = all_within_target && within;
-    std::printf("  %-10s %-6s %6.3f  %s\n", ratio.operation, ratio.shape,
-                ratio.generic_over_specialized, within ? "OK" : "MISS");
+    std::printf("  %-10s %-6s %-13s %6.3f  %s\n", ratio.operation,
+                ratio.shape, ratio.policy, ratio.generic_over_specialized,
+                within ? "OK" : "MISS");
   }
   if (!ratios.empty()) {
     std::printf("target check: %s\n",
-                all_within_target ? "all per-row cases within 1.10x"
-                                  : "MISSED for at least one per-row case");
+                all_within_target
+                    ? "all generic/specialized cases within 1.10x"
+                    : "MISSED for at least one generic/specialized case");
   }
   return 0;
 }

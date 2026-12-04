@@ -1,4 +1,4 @@
-/// TileCpp milestone-3 execution comparison.
+/// TileCpp milestone-4 execution matrix.
 ///
 /// Compares three execution policies on identical numerical work, with the
 /// same per-row scaling policy and the same synchronous kernels:
@@ -8,11 +8,12 @@
 ///  - `coroutine`: one `stdexec::task` per batch that `co_await`s the same
 ///    stage senders.
 ///
-/// The matrix varies shape, work-unit size (rows per unit), worker count and
-/// the number of batches in flight. It reports effective throughput, median and
-/// p95 batch latency, and heap allocations per batch. All inputs are generated
-/// from fixed seeds; batch setup happens before each timed sample, and only the
-/// run itself is measured. Build in Release for meaningful numbers.
+/// The full matrix varies matrix shape, work-unit size (rows per unit), worker
+/// count (1, 2, 4, 8) and the number of batches in flight (1, 2, 4, 8). It
+/// reports effective throughput, median and p95 batch latency, tracked peak
+/// heap memory and heap allocations. All inputs are generated from fixed seeds;
+/// batch setup happens before each timed sample, and only the run itself is
+/// measured. Build in Release for meaningful numbers.
 ///
 /// The proposal's coroutine-overhead target (coroutine within 10% of the
 /// equivalent sender pipeline for sufficiently large tasks) is checked and
@@ -41,54 +42,110 @@
 
 #include "tilecpp/tilecpp.hpp"
 
+#if defined(__APPLE__)
+#include <sys/resource.h>
+#endif
+
 // ---------------------------------------------------------------------------
-// Allocation counting
+// Allocation counting and tracked live memory
 // ---------------------------------------------------------------------------
 //
 // The benchmark executable replaces the global allocation functions so that
 // "allocations per batch" includes every heap allocation made by the pipeline,
 // stdexec operation states, coroutine frames and the kernels, not just TileCpp's
-// own buffers. Batch construction/filling happens outside the timed region and
-// is therefore excluded.
+// own buffers. Each block carries a small header with its size and real base
+// pointer, so live and peak memory can be tracked without relying on sized
+// delete. Batch construction/filling happens outside the timed region; the
+// allocations made there are excluded from the count but included in the peak
+// heap footprint (the run owns that storage).
 
 namespace {
 
 std::atomic<std::size_t> allocation_count{0};
+std::atomic<std::size_t> live_bytes{0};
+std::atomic<std::size_t> peak_bytes{0};
 
-void record_allocation() noexcept {
+constexpr std::size_t allocation_header_bytes = 16;
+
+struct allocation_header {
+  std::size_t size;
+  void* base;
+};
+
+static_assert(sizeof(allocation_header) <= allocation_header_bytes);
+
+void record_allocation(std::size_t size) noexcept {
   allocation_count.fetch_add(1, std::memory_order_relaxed);
+  const std::size_t now =
+      live_bytes.fetch_add(size, std::memory_order_relaxed) + size;
+  std::size_t peak = peak_bytes.load(std::memory_order_relaxed);
+  while (now > peak &&
+         !peak_bytes.compare_exchange_weak(peak, now,
+                                           std::memory_order_relaxed)) {
+  }
 }
 
-[[nodiscard]] void* counted_malloc(std::size_t size) {
-  record_allocation();
-  void* pointer = std::malloc(size == 0 ? 1 : size);
+void record_deallocation(std::size_t size) noexcept {
+  live_bytes.fetch_sub(size, std::memory_order_relaxed);
+}
+
+[[nodiscard]] std::size_t current_live_bytes() noexcept {
+  return live_bytes.load(std::memory_order_relaxed);
+}
+
+[[nodiscard]] std::size_t current_peak_bytes() noexcept {
+  return peak_bytes.load(std::memory_order_relaxed);
+}
+
+void reset_peak_bytes() noexcept {
+  peak_bytes.store(current_live_bytes(), std::memory_order_relaxed);
+}
+
+[[nodiscard]] void* counted_allocate(std::size_t size,
+                                     std::size_t alignment) {
+  const std::size_t effective_alignment =
+      alignment < allocation_header_bytes ? allocation_header_bytes
+                                          : alignment;
+  void* base = nullptr;
+  if (::posix_memalign(&base, effective_alignment,
+                       size + effective_alignment) != 0) {
+    throw std::bad_alloc();
+  }
+  auto* pointer = static_cast<std::byte*>(base) + effective_alignment;
+  auto* header = reinterpret_cast<allocation_header*>(
+      pointer - allocation_header_bytes);
+  header->size = size;
+  header->base = base;
+  record_allocation(size);
+  return pointer;
+}
+
+void counted_deallocate(void* pointer) noexcept {
   if (pointer == nullptr) {
-    throw std::bad_alloc();
+    return;
   }
-  return pointer;
-}
-
-[[nodiscard]] void* counted_aligned_malloc(std::size_t size,
-                                           std::align_val_t alignment) {
-  record_allocation();
-  const auto align = static_cast<std::size_t>(alignment);
-  void* pointer = nullptr;
-  if (posix_memalign(&pointer, align, size == 0 ? 1 : size) != 0) {
-    throw std::bad_alloc();
-  }
-  return pointer;
+  auto* header = reinterpret_cast<allocation_header*>(
+      static_cast<std::byte*>(pointer) - allocation_header_bytes);
+  const std::size_t size = header->size;
+  void* base = header->base;
+  record_deallocation(size);
+  std::free(base);
 }
 
 }  // namespace
 
-void* operator new(std::size_t size) { return counted_malloc(size); }
-void* operator new[](std::size_t size) { return counted_malloc(size); }
+void* operator new(std::size_t size) {
+  return counted_allocate(size, allocation_header_bytes);
+}
+void* operator new[](std::size_t size) {
+  return counted_allocate(size, allocation_header_bytes);
+}
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
-  return counted_aligned_malloc(size, alignment);
+  return counted_allocate(size, static_cast<std::size_t>(alignment));
 }
 void* operator new[](std::size_t size, std::align_val_t alignment) {
-  return counted_aligned_malloc(size, alignment);
+  return counted_allocate(size, static_cast<std::size_t>(alignment));
 }
 
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
@@ -106,24 +163,26 @@ void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
   }
 }
 
-void operator delete(void* pointer) noexcept { std::free(pointer); }
-void operator delete[](void* pointer) noexcept { std::free(pointer); }
-void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+void operator delete(void* pointer) noexcept { counted_deallocate(pointer); }
+void operator delete[](void* pointer) noexcept { counted_deallocate(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept {
+  counted_deallocate(pointer);
+}
 void operator delete[](void* pointer, std::size_t) noexcept {
-  std::free(pointer);
+  counted_deallocate(pointer);
 }
 void operator delete(void* pointer, std::align_val_t) noexcept {
-  std::free(pointer);
+  counted_deallocate(pointer);
 }
 void operator delete[](void* pointer, std::align_val_t) noexcept {
-  std::free(pointer);
+  counted_deallocate(pointer);
 }
 void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept {
-  std::free(pointer);
+  counted_deallocate(pointer);
 }
 void operator delete[](void* pointer, std::size_t,
                        std::align_val_t) noexcept {
-  std::free(pointer);
+  counted_deallocate(pointer);
 }
 
 namespace {
@@ -141,7 +200,7 @@ using execution_backend = typename tilecpp::vectorized_sequential::backend;
 
 constexpr int warmup_samples = 3;
 constexpr int timed_samples = 15;
-constexpr std::size_t batches_per_sample = 4;
+constexpr std::size_t batches_per_sample = 8;
 constexpr double coroutine_overhead_target = 1.10;
 
 struct shape_case {
@@ -157,8 +216,8 @@ constexpr shape_case shapes[] = {
 };
 
 constexpr std::size_t unit_sizes[] = {1, 8, 32};
-constexpr std::size_t worker_counts[] = {1, 2, 4};
-constexpr std::size_t in_flight_counts[] = {1, 4};
+constexpr std::size_t worker_counts[] = {1, 2, 4, 8};
+constexpr std::size_t in_flight_counts[] = {1, 2, 4, 8};
 
 [[noreturn]] void fail(const char* message) {
   std::fprintf(stderr, "async benchmark failure: %s\n", message);
@@ -180,6 +239,18 @@ constexpr std::size_t in_flight_counts[] = {1, 4};
       return "coroutine";
   }
   return "unknown";
+}
+
+[[nodiscard]] double percentile(std::vector<double> values, double fraction) {
+  if (values.empty()) {
+    return 0.0;
+  }
+  std::sort(values.begin(), values.end());
+  const double index =
+      std::ceil(fraction * static_cast<double>(values.size())) - 1.0;
+  const auto clamped = static_cast<std::size_t>(
+      std::max(0.0, std::min(index, static_cast<double>(values.size() - 1))));
+  return values[clamped];
 }
 
 /// Deterministic finite input with a representative magnitude mix.
@@ -230,6 +301,8 @@ struct sample_result {
   double wall_ns = 0.0;
   std::vector<double> latencies_ns{};
   std::size_t allocations = 0;
+  std::size_t start_heap_bytes = 0;
+  std::size_t peak_heap_bytes = 0;
   std::size_t peak_in_flight = 0;
 };
 
@@ -241,15 +314,20 @@ struct sample_result {
   auto batches = make_batches(shape, values);
   const std::size_t allocations_before =
       allocation_count.load(std::memory_order_relaxed);
+  const std::size_t start_heap = current_live_bytes();
+  reset_peak_bytes();
   const double start = now_ns();
   auto report = async::run_batches<per_row_scale<e4m3fn>, execution_backend>(
       pool, std::move(batches), options, mode);
   const double elapsed = now_ns() - start;
+  const std::size_t peak_heap = current_peak_bytes();
 
   sample_result result;
   result.wall_ns = elapsed;
   result.allocations =
       allocation_count.load(std::memory_order_relaxed) - allocations_before;
+  result.start_heap_bytes = start_heap;
+  result.peak_heap_bytes = peak_heap;
   result.peak_in_flight = report.peak_in_flight;
   if (report.outcomes.size() != batches_per_sample) {
     fail("unexpected outcome count");
@@ -288,18 +366,6 @@ void warm_up_pipeline(async::thread_pool& pool) {
   }
 }
 
-[[nodiscard]] double percentile(std::vector<double> values, double fraction) {
-  if (values.empty()) {
-    return 0.0;
-  }
-  std::sort(values.begin(), values.end());
-  const double index =
-      std::ceil(fraction * static_cast<double>(values.size())) - 1.0;
-  const auto clamped = static_cast<std::size_t>(
-      std::max(0.0, std::min(index, static_cast<double>(values.size() - 1))));
-  return values[clamped];
-}
-
 struct case_result {
   std::string shape;
   std::size_t workers = 0;
@@ -307,9 +373,12 @@ struct case_result {
   std::size_t in_flight = 0;
   async::run_mode mode = async::run_mode::sequential;
   double throughput_gbps = 0.0;
+  double throughput_low_gbps = 0.0;
+  double throughput_high_gbps = 0.0;
   double median_ms = 0.0;
   double p95_ms = 0.0;
   double allocations_per_batch = 0.0;
+  double peak_heap_mib = 0.0;
   std::size_t peak_in_flight = 0;
 };
 
@@ -320,22 +389,32 @@ struct case_result {
          scales * static_cast<double>(sizeof(float));
 }
 
+[[nodiscard]] double batches_payload_bytes(const shape_case& shape) {
+  return batch_bytes(shape) * static_cast<double>(batches_per_sample);
+}
+
 struct case_accumulator {
   std::vector<double> latencies_ns{};
+  std::vector<double> throughput_gbps{};
   double total_wall_ns = 0.0;
   std::size_t total_allocations = 0;
+  std::size_t peak_heap_bytes = 0;
   std::size_t peak_in_flight = 0;
 };
 
 void accumulate(case_accumulator& accumulator,
-                const sample_result& measured) {
+                const sample_result& measured, double bytes_per_sample) {
   accumulator.total_wall_ns += measured.wall_ns;
   accumulator.total_allocations += measured.allocations;
+  accumulator.peak_heap_bytes =
+      std::max(accumulator.peak_heap_bytes, measured.peak_heap_bytes);
   accumulator.peak_in_flight =
       std::max(accumulator.peak_in_flight, measured.peak_in_flight);
   accumulator.latencies_ns.insert(accumulator.latencies_ns.end(),
                                   measured.latencies_ns.begin(),
                                   measured.latencies_ns.end());
+  accumulator.throughput_gbps.push_back(
+      bytes_per_sample / (measured.wall_ns / 1.0e9) / 1.0e9);
 }
 
 [[nodiscard]] case_result finalise(const shape_case& shape,
@@ -353,12 +432,17 @@ void accumulate(case_accumulator& accumulator,
   const double total_batches =
       static_cast<double>(timed_samples) *
       static_cast<double>(batches_per_sample);
-  result.throughput_gbps = (batch_bytes(shape) * total_batches) /
+  const double bytes = batches_payload_bytes(shape);
+  result.throughput_gbps = bytes * static_cast<double>(timed_samples) /
                            (accumulator.total_wall_ns / 1.0e9) / 1.0e9;
+  result.throughput_low_gbps = percentile(accumulator.throughput_gbps, 0.10);
+  result.throughput_high_gbps = percentile(accumulator.throughput_gbps, 0.90);
   result.median_ms = percentile(accumulator.latencies_ns, 0.50) / 1.0e6;
   result.p95_ms = percentile(accumulator.latencies_ns, 0.95) / 1.0e6;
   result.allocations_per_batch =
       static_cast<double>(accumulator.total_allocations) / total_batches;
+  result.peak_heap_mib =
+      static_cast<double>(accumulator.peak_heap_bytes) / (1024.0 * 1024.0);
   result.peak_in_flight = accumulator.peak_in_flight;
   return result;
 }
@@ -400,14 +484,14 @@ struct case_group {
   case_accumulator* accumulators[] = {&sequential_accumulator,
                                       &sender_accumulator,
                                       &coroutine_accumulator};
+  const double bytes = batches_payload_bytes(shape);
 
   for (int sample = 0; sample < timed_samples; ++sample) {
-    for (std::size_t offset = 0;
-         offset < std::size(modes); ++offset) {
+    for (std::size_t offset = 0; offset < std::size(modes); ++offset) {
       const std::size_t index =
           (static_cast<std::size_t>(sample) + offset) % std::size(modes);
       accumulate(*accumulators[index],
-                 run_sample(pool, shape, values, options, modes[index]));
+                 run_sample(pool, shape, values, options, modes[index]), bytes);
     }
   }
 
@@ -497,63 +581,151 @@ void verify_modes(async::thread_pool& pool, const shape_case& shape) {
 }
 
 void print_summary(const std::vector<case_result>& results) {
-  std::printf("\n=== Sequential vs sender vs coroutine (unit=8) ===\n");
-  std::printf("%-10s %10s %12s %12s %12s %10s %10s\n", "shape",
-              "seq ms", "sender w=1", "sender w=4", "coro w=4", "thru x",
-              "coro/send");
+  std::printf("\n=== Sequential vs sender vs coroutine (unit=8, in_flight=4) "
+              "===\n");
+  std::printf("%-10s %10s %10s %10s %10s %10s %10s %10s\n", "shape",
+              "seq p95 ms", "send w=1", "send w=4", "send w=8", "coro w=4",
+              "speedup w=8", "coro/send");
+  for (const auto& shape : shapes) {
+    const case_result* sequential = find_case(
+        results, shape.label, 1, 8, 1, async::run_mode::sequential);
+    const case_result* sender_one = find_case(
+        results, shape.label, 1, 8, 4, async::run_mode::sender);
+    const case_result* sender_four = find_case(
+        results, shape.label, 4, 8, 4, async::run_mode::sender);
+    const case_result* sender_eight = find_case(
+        results, shape.label, 8, 8, 4, async::run_mode::sender);
+    const case_result* coroutine_four = find_case(
+        results, shape.label, 4, 8, 4, async::run_mode::coroutine);
+    if (sequential == nullptr || sender_one == nullptr ||
+        sender_four == nullptr || sender_eight == nullptr ||
+        coroutine_four == nullptr) {
+      continue;
+    }
+    const double speedup =
+        sender_eight->throughput_gbps / sequential->throughput_gbps;
+    const double coroutine_overhead =
+        coroutine_four->throughput_gbps / sender_four->throughput_gbps;
+    std::printf("%-10s %10.3f %10.3f %10.3f %10.3f %10.3f %10.2f %10.3f\n",
+                shape.label, sequential->p95_ms, sender_one->p95_ms,
+                sender_four->p95_ms, sender_eight->p95_ms,
+                coroutine_four->p95_ms, speedup, coroutine_overhead);
+  }
+
+  std::printf("\nSender throughput in GB/s by worker count (unit=8, "
+              "in_flight=4):\n");
+  std::printf("%-10s %10s %10s %10s %10s %10s\n", "shape", "sequential",
+              "w=1", "w=2", "w=4", "w=8");
   for (const auto& shape : shapes) {
     const case_result* sequential = find_case(
         results, shape.label, 1, 8, 1, async::run_mode::sequential);
     if (sequential == nullptr) {
       continue;
     }
-    const case_result* sender_one = find_case(
-        results, shape.label, 1, 8, 4, async::run_mode::sender);
-    const case_result* sender_four = find_case(
-        results, shape.label, 4, 8, 4, async::run_mode::sender);
-    const case_result* coroutine_four = find_case(
-        results, shape.label, 4, 8, 4, async::run_mode::coroutine);
-    if (sender_one == nullptr || sender_four == nullptr ||
-        coroutine_four == nullptr) {
+    std::printf("%-10s %10.3f", shape.label, sequential->throughput_gbps);
+    for (const std::size_t workers : worker_counts) {
+      const case_result* sender = find_case(
+          results, shape.label, workers, 8, 4, async::run_mode::sender);
+      if (sender == nullptr) {
+        std::printf(" %10s", "-");
+      } else {
+        std::printf(" %10.3f", sender->throughput_gbps);
+      }
+    }
+    std::printf("\n");
+  }
+
+  std::printf("\nSender throughput in GB/s by batches in flight "
+              "(unit=8, workers=4):\n");
+  std::printf("%-10s %10s %10s %10s %10s %10s\n", "shape", "sequential",
+              "flight=1", "flight=2", "flight=4", "flight=8");
+  for (const auto& shape : shapes) {
+    const case_result* sequential = find_case(
+        results, shape.label, 1, 8, 1, async::run_mode::sequential);
+    if (sequential == nullptr) {
       continue;
     }
-    const double throughput_speedup =
-        sender_four->throughput_gbps / sequential->throughput_gbps;
-    const double coroutine_overhead =
-        coroutine_four->throughput_gbps / sender_four->throughput_gbps;
-    std::printf("%-10s %10.3f %12.3f %12.3f %12.3f %10.2f %10.3f\n",
-                shape.label, sequential->median_ms, sender_one->median_ms,
-                sender_four->median_ms, coroutine_four->median_ms,
-                throughput_speedup, coroutine_overhead);
+    std::printf("%-10s %10.3f", shape.label, sequential->throughput_gbps);
+    for (const std::size_t in_flight : in_flight_counts) {
+      const case_result* sender = find_case(
+          results, shape.label, 4, 8, in_flight, async::run_mode::sender);
+      if (sender == nullptr) {
+        std::printf(" %10s", "-");
+      } else {
+        std::printf(" %10.3f", sender->throughput_gbps);
+      }
+    }
+    std::printf("\n");
+  }
+
+  std::printf("\nParallel speedup (sender / sequential throughput, "
+              "in_flight=4):\n");
+  std::printf("%-10s %6s %8s %8s %8s %8s\n", "shape", "unit", "w=1",
+              "w=2", "w=4", "w=8");
+  for (const auto& shape : shapes) {
+    const case_result* sequential = find_case(
+        results, shape.label, 1, 8, 1, async::run_mode::sequential);
+    if (sequential == nullptr) {
+      continue;
+    }
+    for (const std::size_t unit_size : unit_sizes) {
+      std::printf("%-10s %6zu", shape.label, unit_size);
+      for (const std::size_t workers : worker_counts) {
+        const case_result* sender = find_case(
+            results, shape.label, workers, unit_size, 4,
+            async::run_mode::sender);
+        if (sender == nullptr) {
+          std::printf(" %8s", "-");
+        } else {
+          std::printf(" %8.2f",
+                      sender->throughput_gbps / sequential->throughput_gbps);
+        }
+      }
+      std::printf("\n");
+    }
   }
 
   std::printf("\nCoroutine-overhead target on the large workload "
               "(coroutine/sender throughput >= %.2f):\n",
               1.0 / coroutine_overhead_target);
-  bool any_large = false;
+  std::vector<double> large_ratios;
+  std::size_t large_misses = 0;
   for (const std::size_t unit_size : {std::size_t{8}, std::size_t{32}}) {
-    const case_result* sender =
-        find_case(results, "512x4096", 4, unit_size, 4, async::run_mode::sender);
-    const case_result* coroutine = find_case(results, "512x4096", 4, unit_size,
-                                             4, async::run_mode::coroutine);
-    if (sender == nullptr || coroutine == nullptr) {
-      continue;
+    for (const std::size_t workers : worker_counts) {
+      for (const std::size_t in_flight : in_flight_counts) {
+        const case_result* sender =
+            find_case(results, "512x4096", workers, unit_size, in_flight,
+                      async::run_mode::sender);
+        const case_result* coroutine =
+            find_case(results, "512x4096", workers, unit_size, in_flight,
+                      async::run_mode::coroutine);
+        if (sender == nullptr || coroutine == nullptr) {
+          continue;
+        }
+        const double ratio =
+            coroutine->throughput_gbps / sender->throughput_gbps;
+        large_ratios.push_back(ratio);
+        if (ratio < 1.0 / coroutine_overhead_target) {
+          ++large_misses;
+          std::printf("  512x4096 unit=%-2zu w=%zu in_flight=%zu: %.3f MISS\n",
+                      unit_size, workers, in_flight, ratio);
+        }
+      }
     }
-    any_large = true;
-    const double overhead = coroutine->throughput_gbps / sender->throughput_gbps;
-    std::printf("  512x4096 unit=%-2zu in_flight=4: coroutine/sender "
-                "throughput = %.3f  %s\n",
-                unit_size, overhead,
-                overhead >= 1.0 / coroutine_overhead_target
-                    ? "PASS"
-                    : "MISS (reported)");
   }
-  if (!any_large) {
+  if (large_ratios.empty()) {
     std::printf("  (no large cases)\n");
+  } else {
+    std::printf("  512x4096, %zu large cases: coroutine/sender min = %.3f, "
+                "median = %.3f, max = %.3f; %zu below target\n",
+                large_ratios.size(), percentile(large_ratios, 0.0),
+                percentile(large_ratios, 0.5), percentile(large_ratios, 1.0),
+                large_misses);
   }
 
-  std::printf("\nParallel benefit at unit=8, in_flight=4 "
-              "(sender w=4 throughput vs w=1 and vs sequential):\n");
+  std::printf("\nAllocations per batch at unit=8, workers=4, in_flight=4:\n");
+  std::printf("%-10s %12s %12s %12s %12s\n", "shape", "seq", "sender w=1",
+              "sender w=4", "coroutine w=4");
   for (const auto& shape : shapes) {
     const case_result* sequential = find_case(
         results, shape.label, 1, 8, 1, async::run_mode::sequential);
@@ -561,18 +733,38 @@ void print_summary(const std::vector<case_result>& results) {
         results, shape.label, 1, 8, 4, async::run_mode::sender);
     const case_result* sender_four = find_case(
         results, shape.label, 4, 8, 4, async::run_mode::sender);
+    const case_result* coroutine_four = find_case(
+        results, shape.label, 4, 8, 4, async::run_mode::coroutine);
     if (sequential == nullptr || sender_one == nullptr ||
-        sender_four == nullptr) {
+        sender_four == nullptr || coroutine_four == nullptr) {
       continue;
     }
-    const double vs_worker_one =
-        sender_four->throughput_gbps / sender_one->throughput_gbps;
-    const double vs_sequential =
-        sender_four->throughput_gbps / sequential->throughput_gbps;
-    std::printf("  %-10s w=4/w=1 = %.2fx, w=4/sequential = %.2fx, %s\n",
-                shape.label, vs_worker_one, vs_sequential,
-                vs_sequential > 1.05 ? "parallel wins"
-                                     : "parallel does not pay off");
+    std::printf("%-10s %12.1f %12.1f %12.1f %12.1f\n", shape.label,
+                sequential->allocations_per_batch,
+                sender_one->allocations_per_batch,
+                sender_four->allocations_per_batch,
+                coroutine_four->allocations_per_batch);
+  }
+
+  std::printf("\nPeak tracked heap (MiB) by shape: payload of the %zu "
+              "pre-created batches vs measured peak:\n",
+              batches_per_sample);
+  std::printf("%-10s %14s %14s %14s\n", "shape", "payload", "min peak",
+              "max peak");
+  for (const auto& shape : shapes) {
+    double low = std::numeric_limits<double>::max();
+    double high = 0.0;
+    for (const auto& result : results) {
+      if (result.shape == shape.label) {
+        low = std::min(low, result.peak_heap_mib);
+        high = std::max(high, result.peak_heap_mib);
+      }
+    }
+    if (low == std::numeric_limits<double>::max()) {
+      continue;
+    }
+    std::printf("%-10s %14.2f %14.2f %14.2f\n", shape.label,
+                batches_payload_bytes(shape) / (1024.0 * 1024.0), low, high);
   }
 }
 
@@ -583,7 +775,7 @@ int main() {
   std::printf("warning: this benchmark is not a Release build; timings are "
               "not representative\n");
 #endif
-  std::printf("TileCpp milestone-3 execution comparison\n");
+  std::printf("TileCpp milestone-4 execution matrix\n");
   std::printf("hardware threads: %u\n",
               std::thread::hardware_concurrency());
   std::printf("pinned stdexec: fc5937a544db908edbde37c9aa67b8d308e6a788\n");
@@ -593,8 +785,9 @@ int main() {
   std::printf("batches per sample: %zu, warm-up samples: %d, timed samples: "
               "%d\n",
               batches_per_sample, warmup_samples, timed_samples);
-  std::printf("throughput counts input (4 B) + output (1 B) + scale (4 B) per "
-              "logical element/row; allocations exclude batch setup\n");
+  std::printf("throughput counts input (4 B) + output (1 B) + scale (4 B per "
+              "row); allocations exclude batch setup; peak heap includes the "
+              "pre-created batch storage and excludes thread stacks\n");
 
   std::vector<case_result> results;
   {
@@ -602,11 +795,16 @@ int main() {
     warm_up_pipeline(warmup_pool);
   }
 
-  for (const auto workers : worker_counts) {
-    async::thread_pool pool(workers);
+  {
     async::thread_pool verification_pool(2);
     for (const auto& shape : shapes) {
       verify_modes(verification_pool, shape);
+    }
+  }
+
+  for (const auto workers : worker_counts) {
+    async::thread_pool pool(workers);
+    for (const auto& shape : shapes) {
       const auto values = make_input(shape, 20261204U);
       for (const auto unit_size : unit_sizes) {
         for (const auto in_flight : in_flight_counts) {
@@ -614,7 +812,7 @@ int main() {
               measure_group(pool, shape, values, unit_size, in_flight);
           // Sequential execution does not depend on the in-flight limit; keep
           // one baseline row per (worker count, unit size) instead of
-          // duplicating it for both limits.
+          // duplicating it for every limit.
           if (in_flight == in_flight_counts[0]) {
             results.push_back(std::move(group.sequential));
           }
@@ -626,19 +824,38 @@ int main() {
   }
 
   std::printf(
-      "\n%-10s %7s %5s %9s %-13s %12s %10s %10s %12s\n", "shape", "workers",
-      "unit", "in_flight", "mode", "GB/s", "median ms", "p95 ms",
-      "allocs/batch");
+      "\n%-10s %7s %5s %9s %-11s %10s %7s %10s %10s %12s %10s %9s\n", "shape",
+      "workers", "unit", "in_flight", "mode", "GB/s", "spread%", "median ms",
+      "p95 ms", "allocs/batch", "peak MiB", "peak");
   for (const auto& result : results) {
-    std::printf("%-10s %7zu %5zu %9zu %-13s %12.3f %10.3f %10.3f %12.1f\n",
+    const double spread =
+        result.throughput_gbps == 0.0
+            ? 0.0
+            : (result.throughput_high_gbps - result.throughput_low_gbps) /
+                  result.throughput_gbps * 100.0;
+    std::printf("%-10s %7zu %5zu %9zu %-11s %10.3f %7.1f %10.3f %10.3f "
+                "%12.1f %10.2f %9zu\n",
                 result.shape.c_str(), result.workers, result.unit_size,
                 result.in_flight, mode_label(result.mode),
-                result.throughput_gbps, result.median_ms, result.p95_ms,
-                result.allocations_per_batch);
+                result.throughput_gbps, spread, result.median_ms,
+                result.p95_ms, result.allocations_per_batch,
+                result.peak_heap_mib, result.peak_in_flight);
   }
 
   print_summary(results);
   std::printf("\nallocation counter total: %zu\n",
               allocation_count.load(std::memory_order_relaxed));
+  std::printf("tracked live heap after the run: %.2f MiB\n",
+              static_cast<double>(current_live_bytes()) / (1024.0 * 1024.0));
+#if defined(__APPLE__)
+  {
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+      std::printf("process peak RSS (getrusage, includes thread stacks and "
+                  "the loader): %.2f MiB\n",
+                  static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0));
+    }
+  }
+#endif
   return 0;
 }

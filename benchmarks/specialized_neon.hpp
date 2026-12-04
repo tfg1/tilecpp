@@ -10,7 +10,8 @@
 /// numerical rules, this implementation reproduces the library's documented
 /// rounding points exactly (float64 division/scale, round-to-nearest-even
 /// E4M3FN encoding, float32 dequantization multiply) but hard-codes:
-///  - per-row scaling only (one scale per row);
+///  - per-row and per-block scaling (one scale per row, or one per
+///    compile-time block extent);
 ///  - contiguous, unpadded rows (fixed 32-column chunks, 8-column groups,
 ///    scalar tail);
 ///  - minimal validation (no runtime error paths, no error-slot allocation);
@@ -167,34 +168,110 @@ inline void dequantize_8(const std::uint8_t* source, float* destination,
   return scale == 0.0F ? std::numeric_limits<float>::denorm_min() : scale;
 }
 
+/// Encodes one contiguous segment with the specialized kernel's fixed
+/// 32-column chunks and scalar tail.
+inline void encode_range(const float* source, std::uint8_t* destination,
+                         std::size_t count, float scale) noexcept {
+  const float64x2_t scale64 = vdupq_n_f64(static_cast<double>(scale));
+  std::size_t index = 0;
+  for (; index + 32 <= count; index += 32) {
+    encode_8(source + index, destination + index, scale64);
+    encode_8(source + index + 8, destination + index + 8, scale64);
+    encode_8(source + index + 16, destination + index + 16, scale64);
+    encode_8(source + index + 24, destination + index + 24, scale64);
+  }
+  for (; index + 8 <= count; index += 8) {
+    encode_8(source + index, destination + index, scale64);
+  }
+  for (; index < count; ++index) {
+    const float normalized = static_cast<float>(
+        static_cast<double>(source[index]) / static_cast<double>(scale));
+    destination[index] = tilecpp::e4m3fn::encode(normalized);
+  }
+}
+
+/// Decodes one contiguous segment with the specialized kernel's fixed
+/// 32-column chunks and scalar tail.
+inline void decode_range(const std::uint8_t* source, float* destination,
+                         std::size_t count, float scale) noexcept {
+  const float32x4_t scale32 = vdupq_n_f32(scale);
+  std::size_t index = 0;
+  for (; index + 32 <= count; index += 32) {
+    dequantize_8(source + index, destination + index, scale32);
+    dequantize_8(source + index + 8, destination + index + 8, scale32);
+    dequantize_8(source + index + 16, destination + index + 16, scale32);
+    dequantize_8(source + index + 24, destination + index + 24, scale32);
+  }
+  for (; index + 8 <= count; index += 8) {
+    dequantize_8(source + index, destination + index, scale32);
+  }
+  for (; index < count; ++index) {
+    const float decoded = tilecpp::e4m3fn::decode(source[index]);
+    destination[index] = static_cast<float>(
+        static_cast<double>(decoded) * static_cast<double>(scale));
+  }
+}
+
 }  // namespace
+
+/// Per-block, contiguous quantizer.  `BlockExtent == 0` means one segment per
+/// row (the per-row policy); a positive extent tiles each row like
+/// `tilecpp::per_block_scale`.  Preconditions: `columns > 0`, `rows > 0`,
+/// non-aliasing buffers.  No validation is performed.
+template <std::size_t BlockExtent>
+inline void quantize_per_block(const float* input, std::uint8_t* output,
+                               float* scales, std::size_t rows,
+                               std::size_t columns) noexcept {
+  const std::size_t blocks = BlockExtent == 0
+                                 ? (columns == 0 ? 0 : 1)
+                                 : 1 + (columns - 1) / BlockExtent;
+  const std::size_t extent = BlockExtent == 0 ? columns : BlockExtent;
+  for (std::size_t row = 0; row < rows; ++row) {
+    const float* source = input + row * columns;
+    std::uint8_t* destination = output + row * columns;
+    for (std::size_t block = 0; block < blocks; ++block) {
+      const std::size_t begin = block * extent;
+      const std::size_t length = extent < columns - begin
+                                     ? extent
+                                     : columns - begin;
+      const float scale =
+          scale_from_max_abs(row_max_abs(source + begin, length));
+      scales[row * blocks + block] = scale;
+      encode_range(source + begin, destination + begin, length, scale);
+    }
+  }
+}
 
 /// Per-row, contiguous quantizer.  Preconditions: `columns > 0`, `rows > 0`,
 /// non-aliasing buffers.  No validation is performed.
 inline void quantize_per_row(const float* input, std::uint8_t* output,
                              float* scales, std::size_t rows,
                              std::size_t columns) noexcept {
+  quantize_per_block<0>(input, output, scales, rows, columns);
+}
+
+/// Per-block, contiguous dequantizer.  `BlockExtent == 0` means one segment per
+/// row.  Preconditions: `columns > 0`, `rows > 0`, valid positive finite
+/// scales, non-aliasing buffers.
+template <std::size_t BlockExtent>
+inline void dequantize_per_block(const std::uint8_t* input,
+                                 const float* scales, float* output,
+                                 std::size_t rows,
+                                 std::size_t columns) noexcept {
+  const std::size_t blocks = BlockExtent == 0
+                                 ? (columns == 0 ? 0 : 1)
+                                 : 1 + (columns - 1) / BlockExtent;
+  const std::size_t extent = BlockExtent == 0 ? columns : BlockExtent;
   for (std::size_t row = 0; row < rows; ++row) {
-    const float* source = input + row * columns;
-    std::uint8_t* destination = output + row * columns;
-    const float scale = scale_from_max_abs(row_max_abs(source, columns));
-    scales[row] = scale;
-    const float64x2_t scale64 = vdupq_n_f64(static_cast<double>(scale));
-    std::size_t index = 0;
-    // Fixed 32-column chunks: four independent 8-column groups.
-    for (; index + 32 <= columns; index += 32) {
-      encode_8(source + index, destination + index, scale64);
-      encode_8(source + index + 8, destination + index + 8, scale64);
-      encode_8(source + index + 16, destination + index + 16, scale64);
-      encode_8(source + index + 24, destination + index + 24, scale64);
-    }
-    for (; index + 8 <= columns; index += 8) {
-      encode_8(source + index, destination + index, scale64);
-    }
-    for (; index < columns; ++index) {
-      const float normalized = static_cast<float>(
-          static_cast<double>(source[index]) / static_cast<double>(scale));
-      destination[index] = tilecpp::e4m3fn::encode(normalized);
+    const std::uint8_t* source = input + row * columns;
+    float* destination = output + row * columns;
+    for (std::size_t block = 0; block < blocks; ++block) {
+      const std::size_t begin = block * extent;
+      const std::size_t length = extent < columns - begin
+                                     ? extent
+                                     : columns - begin;
+      decode_range(source + begin, destination + begin, length,
+                   scales[row * blocks + block]);
     }
   }
 }
@@ -204,27 +281,7 @@ inline void quantize_per_row(const float* input, std::uint8_t* output,
 inline void dequantize_per_row(const std::uint8_t* input, const float* scales,
                                float* output, std::size_t rows,
                                std::size_t columns) noexcept {
-  for (std::size_t row = 0; row < rows; ++row) {
-    const std::uint8_t* source = input + row * columns;
-    float* destination = output + row * columns;
-    const float scale = scales[row];
-    const float32x4_t scale32 = vdupq_n_f32(scale);
-    std::size_t index = 0;
-    for (; index + 32 <= columns; index += 32) {
-      dequantize_8(source + index, destination + index, scale32);
-      dequantize_8(source + index + 8, destination + index + 8, scale32);
-      dequantize_8(source + index + 16, destination + index + 16, scale32);
-      dequantize_8(source + index + 24, destination + index + 24, scale32);
-    }
-    for (; index + 8 <= columns; index += 8) {
-      dequantize_8(source + index, destination + index, scale32);
-    }
-    for (; index < columns; ++index) {
-      const float decoded = tilecpp::e4m3fn::decode(source[index]);
-      destination[index] = static_cast<float>(
-          static_cast<double>(decoded) * static_cast<double>(scale));
-    }
-  }
+  dequantize_per_block<0>(input, scales, output, rows, columns);
 }
 
 }  // namespace tilecpp_bench::specialized
