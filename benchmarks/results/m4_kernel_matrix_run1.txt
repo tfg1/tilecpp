@@ -1,0 +1,119 @@
+TileCpp milestone-4 kernel matrix: generic SIMD vs specialized SIMD
+build: optimized (NDEBUG defined)
+compiler: Apple/clang 21.0.0
+method: 5 warm-up calls, 21 interleaved samples, ~30 ms per sample; p95 is the nearest-rank 95th percentile of the per-element samples
+
+op shape         size implementation     scaling         median      p95  spread%     GB/s
+q  small    128x256   scalar             per-row         11.216   11.540      2.1     0.45
+q  small    128x256   generic-simd       per-row          0.787    0.819      3.4     6.37
+q  small    128x256   specialized-simd   per-row          0.752    0.756      0.4     6.67
+d  small    128x256   scalar             per-row          4.476    4.487      0.2     1.12
+d  small    128x256   generic-simd       per-row          0.427    0.428      0.6    11.76
+d  small    128x256   specialized-simd   per-row          0.398    0.399      0.2    12.60
+q  small    128x256   scalar             per-block-32    11.520   11.531      0.2     0.44
+q  small    128x256   generic-simd       per-block-32     1.164    1.170      0.9     4.40
+q  small    128x256   specialized-simd   per-block-32     1.012    1.017      0.2     5.06
+d  small    128x256   scalar             per-block-32     4.665    4.671      0.2     1.10
+d  small    128x256   generic-simd       per-block-32     0.518    0.519      0.2     9.90
+d  small    128x256   specialized-simd   per-block-32     0.409    0.410      0.1    12.52
+q  small    128x256   scalar             per-block-128   11.269   11.334      0.3     0.45
+q  small    128x256   generic-simd       per-block-128    0.842    0.843      0.2     5.98
+q  small    128x256   specialized-simd   per-block-128    0.793    0.806      0.4     6.35
+d  small    128x256   scalar             per-block-128    4.519    4.593      0.4     1.11
+d  small    128x256   generic-simd       per-block-128    0.437    0.440      1.1    11.51
+d  small    128x256   specialized-simd   per-block-128    0.401    0.409      1.5    12.54
+q  small    128x256   scalar             per-block-512   11.206   11.225      0.2     0.45
+q  small    128x256   generic-simd       per-block-512    0.787    0.790      0.2     6.37
+q  small    128x256   specialized-simd   per-block-512    0.753    0.754      0.2     6.66
+d  small    128x256   scalar             per-block-512    4.473    4.481      0.2     1.12
+d  small    128x256   generic-simd       per-block-512    0.426    0.428      0.5    11.76
+d  small    128x256   specialized-simd   per-block-512    0.399    0.400      0.1    12.56
+validation: specialized and generic SIMD outputs are bit-identical (small, all scaling policies)
+q  medium   256x1024  scalar             per-row         11.156   11.166      0.1     0.45
+q  medium   256x1024  generic-simd       per-row          0.738    0.739      0.2     6.78
+q  medium   256x1024  specialized-simd   per-row          0.728    0.729      0.2     6.87
+d  medium   256x1024  scalar             per-row          4.429    4.439      0.3     1.13
+d  medium   256x1024  generic-simd       per-row          0.405    0.406      0.3    12.35
+d  medium   256x1024  specialized-simd   per-row          0.397    0.398      0.2    12.60
+q  medium   256x1024  scalar             per-block-32    11.523   11.587      0.7     0.44
+q  medium   256x1024  generic-simd       per-block-32     1.133    1.137      0.5     4.52
+q  medium   256x1024  specialized-simd   per-block-32     1.013    1.016      0.4     5.06
+d  medium   256x1024  scalar             per-block-32     4.642    4.650      0.2     1.10
+d  medium   256x1024  generic-simd       per-block-32     0.512    0.513      0.2    10.01
+d  medium   256x1024  specialized-simd   per-block-32     0.407    0.407      0.2    12.60
+q  medium   256x1024  scalar             per-block-128   11.243   11.283      0.3     0.45
+q  medium   256x1024  generic-simd       per-block-128    0.833    0.834      0.1     6.04
+q  medium   256x1024  specialized-simd   per-block-128    0.793    0.795      0.1     6.35
+d  medium   256x1024  scalar             per-block-128    4.484    4.492      0.3     1.12
+d  medium   256x1024  generic-simd       per-block-128    0.427    0.427      0.1    11.79
+d  medium   256x1024  specialized-simd   per-block-128    0.399    0.400      0.1    12.60
+q  medium   256x1024  scalar             per-block-512   11.181   11.226      0.5     0.45
+q  medium   256x1024  generic-simd       per-block-512    0.751    0.759      1.4     6.67
+q  medium   256x1024  specialized-simd   per-block-512    0.731    0.732      0.2     6.85
+d  medium   256x1024  scalar             per-block-512    4.442    4.466      0.3     1.13
+d  medium   256x1024  generic-simd       per-block-512    0.403    0.403      0.2    12.44
+d  medium   256x1024  specialized-simd   per-block-512    0.398    0.399      0.2    12.57
+validation: specialized and generic SIMD outputs are bit-identical (medium, all scaling policies)
+q  large    512x4096  scalar             per-row         11.163   11.198      0.4     0.45
+q  large    512x4096  generic-simd       per-row          0.725    0.728      0.5     6.90
+q  large    512x4096  specialized-simd   per-row          0.725    0.727      0.7     6.90
+d  large    512x4096  scalar             per-row          4.435    4.442      0.2     1.13
+d  large    512x4096  generic-simd       per-row          0.400    0.400      0.3    12.51
+d  large    512x4096  specialized-simd   per-row          0.398    0.399      0.2    12.55
+q  large    512x4096  scalar             per-block-32    11.523   11.535      0.1     0.44
+q  large    512x4096  generic-simd       per-block-32     1.134    1.136      0.2     4.52
+q  large    512x4096  specialized-simd   per-block-32     1.018    1.020      0.3     5.03
+d  large    512x4096  scalar             per-block-32     4.657    4.662      0.1     1.10
+d  large    512x4096  generic-simd       per-block-32     0.509    0.511      0.4    10.06
+d  large    512x4096  specialized-simd   per-block-32     0.408    0.409      0.3    12.56
+q  large    512x4096  scalar             per-block-128   11.246   11.260      0.2     0.45
+q  large    512x4096  generic-simd       per-block-128    0.836    0.839      0.3     6.02
+q  large    512x4096  specialized-simd   per-block-128    0.797    0.800      0.3     6.31
+d  large    512x4096  scalar             per-block-128    4.501    4.547      0.2     1.12
+d  large    512x4096  generic-simd       per-block-128    0.424    0.426      0.3    11.87
+d  large    512x4096  specialized-simd   per-block-128    0.401    0.402      0.2    12.54
+q  large    512x4096  scalar             per-block-512   11.180   11.185      0.1     0.45
+q  large    512x4096  generic-simd       per-block-512    0.750    0.752      0.3     6.68
+q  large    512x4096  specialized-simd   per-block-512    0.736    0.738      0.4     6.81
+d  large    512x4096  scalar             per-block-512    4.451    4.456      0.1     1.13
+d  large    512x4096  generic-simd       per-block-512    0.404    0.405      0.3    12.40
+d  large    512x4096  specialized-simd   per-block-512    0.399    0.400      0.2    12.54
+validation: specialized and generic SIMD outputs are bit-identical (large, all scaling policies)
+
+alignment effect (generic SIMD quantization, medium 256x1024)
+q  medium   256x1024  offset-0           per-row          0.739    0.740      0.2     6.77
+   input float offset: 0 (0-byte misalignment)
+q  medium   256x1024  offset-1           per-row          0.744    0.747      0.4     6.73
+   input float offset: 1 (4-byte misalignment)
+q  medium   256x1024  offset-2           per-row          0.744    0.745      0.2     6.73
+   input float offset: 2 (8-byte misalignment)
+q  medium   256x1024  offset-3           per-row          0.744    0.745      0.1     6.73
+   input float offset: 3 (12-byte misalignment)
+unaligned/aligned worst-case ratio: 1.007
+
+generic-SIMD / specialized-SIMD execution-time ratios (proposal target: <= 1.10)
+  quantize   small  per-row        1.047  OK
+  dequantize small  per-row        1.072  OK
+  quantize   small  per-block-32   1.150  MISS
+  dequantize small  per-block-32   1.265  MISS
+  quantize   small  per-block-128  1.062  OK
+  dequantize small  per-block-128  1.090  OK
+  quantize   small  per-block-512  1.045  OK
+  dequantize small  per-block-512  1.068  OK
+  quantize   medium per-row        1.013  OK
+  dequantize medium per-row        1.020  OK
+  quantize   medium per-block-32   1.119  MISS
+  dequantize medium per-block-32   1.258  MISS
+  quantize   medium per-block-128  1.051  OK
+  dequantize medium per-block-128  1.068  OK
+  quantize   medium per-block-512  1.027  OK
+  dequantize medium per-block-512  1.011  OK
+  quantize   large  per-row        1.001  OK
+  dequantize large  per-row        1.004  OK
+  quantize   large  per-block-32   1.114  MISS
+  dequantize large  per-block-32   1.248  MISS
+  quantize   large  per-block-128  1.049  OK
+  dequantize large  per-block-128  1.056  OK
+  quantize   large  per-block-512  1.019  OK
+  dequantize large  per-block-512  1.012  OK
+target check: MISSED for at least one generic/specialized case

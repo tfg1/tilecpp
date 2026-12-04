@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(tilecpp VERSION 0.3.0 LANGUAGES CXX)
+project(tilecpp VERSION 0.4.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Pinned third-party dependency: NVIDIA stdexec (sender/receiver, C++26 model)
@@ -45,8 +45,9 @@ option(TILECPP_WERROR "Treat compiler warnings as errors" OFF)
 option(TILECPP_SANITIZE
        "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(TILECPP_SANITIZE_THREAD
-       "Build with ThreadSanitizer (for later concurrency milestones)" OFF)
+       "Build with ThreadSanitizer (for the concurrency tests)" OFF)
 option(TILECPP_BUILD_BENCHMARKS "Build the micro-benchmark executable" ON)
+option(TILECPP_BUILD_EXAMPLES "Build the demonstration executable" ON)
 option(TILECPP_SIMD_EXHAUSTIVE
        "Run the exhaustive NEON encode check over all 2^32 float32 patterns"
        OFF)
@@ -135,4 +136,11 @@ endif()
 # ---------------------------------------------------------------------------
 if(TILECPP_BUILD_BENCHMARKS)
   add_subdirectory(benchmarks)
+endif()
+
+# ---------------------------------------------------------------------------
+# Examples
+# ---------------------------------------------------------------------------
+if(TILECPP_BUILD_EXAMPLES)
+  add_subdirectory(examples)
 endif()

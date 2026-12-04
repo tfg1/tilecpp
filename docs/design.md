@@ -1,8 +1,9 @@
 # TileCpp design
 
 This document records the architecture, the explicit numerical policies and the
-milestone-2/3 measurements of TileCpp. It is the reference for the remaining
-benchmark-harness milestone.
+milestone-2/3/4 measurements of TileCpp. The presentation-ready summary is
+[docs/report.md](report.md); this document is the detailed interface and design
+reference.
 
 ## 1. Scope
 
@@ -36,9 +37,23 @@ Milestone 3 adds:
   median/p95 batch latency and allocation counts, including the proposal's
   coroutine-overhead target check.
 
-Out of scope for this milestone: the full milestone-4 measurement matrix and
-report (multi-node/size sweeps, peak memory, fused SwiGLU) and new numerical or
-SIMD work.
+Milestone 4 completes the project:
+
+- the full kernel matrix (three shapes × per-row and per-block extents 32, 128,
+  512 × quantize/dequantize × scalar/generic/specialized), with median and p95
+  per-element cost and the 1.10x generic/specialized target checked for every
+  policy;
+- the full execution matrix (three shapes × unit sizes 1, 8, 32 × worker counts
+  1, 2, 4, 8 × in-flight limits 1, 2, 4, 8) with throughput, median/p95 batch
+  latency, tracked peak heap memory and allocation counts;
+- the presentation-ready design-trade-off report (`docs/report.md`) and the
+  deterministic execution/cancellation demonstration
+  (`examples/tilecpp_demo.cpp`);
+- committed raw measurement output under `benchmarks/results/`.
+
+The optional fused-SwiGLU stretch goal was not implemented; it is documented
+precisely as future work in the report (§8) instead of being added in the final
+milestone.
 
 ## 2. Layers
 
@@ -419,10 +434,10 @@ strides, and blocks start at arbitrary column offsets, so alignment cannot be
 guaranteed without copying. The backend therefore uses `vld1q_f32`/`vld1_u8`
 and `vst1_*` and never assumes 16-byte alignment. The micro-benchmark measures
 the consequence directly: for a 256x1024 row-major matrix, generic SIMD
-quantization costs 0.729 ns/element with a 0-byte-misaligned input pointer and
-0.734, 0.742 and 0.745 ns/element for 4-, 8- and 12-byte misalignment — a
-worst-case ratio of **1.021** against a run-to-run spread of about 2%, i.e. no
-material penalty on this AArch64 core (a later run measured 1.012). An aligned
+quantization costs 0.739 ns/element with a 0-byte-misaligned input pointer and
+0.744 ns/element for 4-, 8- and 12-byte misalignment — a worst-case ratio of
+**1.007** against a run-to-run spread of about 0.3%, i.e. no material penalty on
+this AArch64 core. An aligned
 allocator would add API surface and copying without a performance benefit; it is
 recorded here as a deliberate non-goal.
 
@@ -631,7 +646,7 @@ a child unit is genuinely in flight.
 - `exec::static_thread_pool` is stdexec's implementation; the milestone does
   not claim to implement a scheduler from scratch.
 
-## 10. Execution comparison (milestone 3)
+## 10. Execution comparison (milestone 4)
 
 ### 10.1 Method
 
@@ -648,195 +663,261 @@ The measurement is deterministic in its inputs and its sample structure:
 
 - shapes: 128x256 (32K elements), 256x1024 (262K), 512x4096 (2.1M);
 - rows per work unit: 1, 8 and 32;
-- worker counts: 1, 2 and 4 (Apple M1, 4 performance + 4 efficiency cores);
-- batches in flight: 1 and 4;
-- four batches per sample, three warm-up samples, fifteen timed samples; each
-  timed round runs sequential, sender and coroutine with a rotating order, so
-  drift and thermal effects do not systematically favour one mode.
+- worker counts: 1, 2, 4 and 8 (Apple M1, 4 performance + 4 efficiency cores);
+- batches in flight: 1, 2, 4 and 8;
+- eight batches per sample, three warm-up samples and fifteen timed samples per
+  case; each timed round runs sequential, sender and coroutine with a rotating
+  order, so drift and thermal effects do not systematically favour one mode.
+
+Sequential execution does not depend on the worker count or in-flight limit, so
+it is recorded once per (shape, unit size) as a baseline. The matrix therefore
+contains 36 sequential baselines and 288 asynchronous cases.
 
 Throughput counts the input (4 B), output (1 B) and scale (4 B per row) moved by
-one batch and divides by the measured wall time. Batch latency is measured from
-operation start to terminal completion (batches waiting for an in-flight slot
-are excluded from their own latency, as documented above), and the reported
-median and p95 pool all batches from all timed samples. Allocation counts come
-from a benchmark-local replacement of the global allocation functions, so they
-include stdexec operation states, coroutine frames, pipeline nodes and the
-kernel's per-call error slots, not only TileCpp buffers; batch construction and
-input filling happen before the timed region and are excluded.
+the submitted batches and divides by the measured wall time. Batch latency is
+measured from operation start to terminal completion (batches waiting for an
+in-flight slot are excluded from their own latency, as documented above), and
+the reported median and p95 pool all batches from all timed samples. Allocation
+counts come from a benchmark-local replacement of the global allocation
+functions, so they include stdexec operation states, coroutine frames, pipeline
+nodes and the kernel's per-call error slots, not only TileCpp buffers; batch
+construction and input filling happen before the timed region and are excluded.
+Peak heap is the peak tracked live heap during a run, including the pre-created
+batch storage and excluding thread stacks and the loader; process peak RSS is
+reported separately. `spread%` is the p10–p90 range of the per-sample
+throughput relative to the median, i.e. run-to-run noise inside a case.
 
 Machine: Apple M1 MacBook Air (8 GB, 4 performance + 4 efficiency cores),
-macOS 27, Apple clang 21.0.0, Release build. As with the milestone-2
-measurements, the machine is a laptop without CPU pinning or thermal control;
-ratios and the shape of the curves are more meaningful than absolute numbers.
+macOS 27, Apple clang 21.0.0, Release build. As with the kernel measurements,
+the machine is a laptop without CPU pinning or thermal control; ratios and the
+shape of the curves are more meaningful than absolute numbers. Two complete
+runs are committed under `benchmarks/results/`; run-to-run variance is
+discussed below.
 
 ### 10.2 Results
 
-One representative run on the machine above (Release, 2026-12-04), with
-`unit_size = 8` rows and four batches in flight:
+Run 1, unit size 8 rows and four batches in flight. Sender throughput in GB/s:
 
-| shape    | sequential median ms | sender w=1 median ms | sender w=4 median ms | coroutine w=4 median ms | sender w=4 / sequential (throughput) | coroutine / sender (throughput) |
-|----------|----------------------|----------------------|----------------------|-------------------------|--------------------------------------|----------------------------------|
-| 128x256  | 0.027                | 0.062                | 0.062                | 0.060                   | 1.32                                 | 1.064                            |
-| 256x1024 | 0.196                | 0.413                | 0.252                | 0.252                   | 2.85                                 | 0.979                            |
-| 512x4096 | 1.540                | 3.359                | 1.281                | 1.316                   | 3.08                                 | 0.983                            |
+| shape    | sequential | w=1  | w=2   | w=4   | w=8   |
+|----------|------------|------|-------|-------|-------|
+| 128x256  | 6.11       | 5.73 | 8.59  | 10.37 | 7.62  |
+| 256x1024 | 6.70       | 6.58 | 12.30 | 20.37 | 20.38 |
+| 512x4096 | 6.82       | 6.81 | 13.34 | 24.23 | 25.85 |
 
-The `sender w=1` column has four batches in flight on one worker, so its
-per-batch latency includes sharing that worker; it is not the pipeline-overhead
-measurement. With one batch in flight:
+p95 batch latency in ms, same configuration (four batches in flight, so a
+single worker's latency includes the queue behind it):
 
-| shape    | sequential ms | sender ms | coroutine ms | allocations sender / coroutine |
-|----------|---------------|-----------|--------------|--------------------------------|
-| 128x256  | 0.027         | 0.030     | 0.030        | 21.5 / 44.5                    |
-| 256x1024 | 0.196         | 0.200     | 0.201        | 37.5 / 60.5                    |
-| 512x4096 | 1.540         | 1.551     | 1.549        | 69.5 / 92.5                    |
+| shape    | sequential | w=1   | w=2   | w=4   | w=8   |
+|----------|------------|-------|-------|-------|-------|
+| 128x256  | 0.028      | 0.113 | 0.085 | 0.084 | 0.103 |
+| 256x1024 | 0.197      | 0.795 | 0.540 | 0.261 | 0.342 |
+| 512x4096 | 1.586      | 6.168 | 3.939 | 2.020 | 2.115 |
 
-At 2.1M elements the sender pipeline is within 1% of sequential and the
-coroutine within 1.5%; at 32K elements the fixed dispatch and allocation cost is
-visible (about 10%). The coroutine costs **23 more allocations per batch**
-than the sender pipeline in every case (one task frame plus its await
-machinery), independent of the amount of numerical work.
+The parallel speedup table (sender / sequential throughput, four batches in
+flight) shows the crossover:
 
-**Coroutine-overhead target.** On the large workload with four workers and four
-batches in flight the coroutine/sender throughput ratio was **0.983** at unit
-size 8 and **0.954** at unit size 32. Repeat runs of the same binary produced
-ratios between 0.948 and 1.064 for these cases. The proposal target (coroutine
-within 10% of the equivalent sender pipeline, i.e. ratio ≥ 0.91) was met in
-every run; the measured gap is a few percent, and the run-to-run spread of the
-laptop is of the same order, so the honest conclusion is that coroutine
-composition is within the target but not measurably cheaper than the sender
-pipeline either. The coroutine's extra 23 allocations are visible in the
-allocation counts but do not dominate at large task sizes.
+| shape    | unit | w=1  | w=2  | w=4  | w=8  |
+|----------|------|------|------|------|------|
+| 128x256  | 1    | 0.78 | 1.00 | 1.34 | 1.03 |
+| 128x256  | 8    | 0.93 | 1.41 | 1.70 | 1.25 |
+| 128x256  | 32   | 0.95 | 1.38 | 1.57 | 1.48 |
+| 256x1024 | 1    | 0.93 | 1.66 | 2.76 | 2.69 |
+| 256x1024 | 8    | 0.98 | 1.84 | 3.04 | 3.04 |
+| 256x1024 | 32   | 0.99 | 1.85 | 2.98 | 3.07 |
+| 512x4096 | 1    | 0.99 | 1.90 | 3.22 | 3.67 |
+| 512x4096 | 8    | 1.00 | 1.96 | 3.55 | 3.79 |
+| 512x4096 | 32   | 1.01 | 1.71 | 3.65 | 3.91 |
 
-**Where parallel execution starts to pay off.** Sender throughput at unit size 8
-and four batches in flight, relative to the sequential baseline on the same
-worker pool:
+**Where parallel execution starts to pay off.** A single sender worker is at
+best break-even with sequential (0.93–1.00x at unit size 8): it pays for
+scheduling and per-unit bookkeeping without gaining parallelism. Two workers
+already win at every shape (1.41x, 1.84x, 1.96x at unit size 8), and four
+workers reach 1.70x, 3.04x and 3.55x. The 32K workload is the crossover region:
+the whole batch is about 28 µs, the same order as the fixed pipeline cost, so
+the in-flight window and unit size matter as much as the worker count. At 262K
+and 2.1M elements the parallel gain is clear and grows with the worker count.
 
-| shape    | 1 worker | 2 workers | 4 workers |
-|----------|----------|-----------|-----------|
-| 128x256  | 0.92     | 1.28      | 1.32      |
-| 256x1024 | 0.99     | 1.73      | 2.77      |
-| 512x4096 | 1.00     | 1.92      | 3.08      |
+**Limits.** Eight workers do not approach an eight-way speedup: the machine has
+four performance and four efficiency cores, and the kernel is partly
+memory-bound. The single-thread NEON kernel sustains about 6.9 GB/s for
+quantization on the large shape, so four workers would reach about 27.6 GB/s if
+compute scaled perfectly; the measured 24.2 GB/s is 88% of that. Eight workers
+reach 25.9 GB/s, a further 7% only on the largest workload, while the small and
+medium workloads gain nothing or get slower. The other limit is fixed per-batch
+and per-unit cost, visible in the one-worker column and in the allocation
+counts below.
 
-With a single worker the pipeline is at best break-even with sequential
-(0.92–1.00x): it pays for scheduling and per-unit allocations without gaining
-parallelism. Two workers already win at 32K elements (1.28x) and win clearly
-from 256x1024 upward (1.73x, 1.92x); four workers reach 3.08x at 2.1M elements.
-The 32K workload is the crossover region: its sequential time is only ~27 µs,
-so fixed costs are comparable to the useful work.
+Large workload, four workers, unit size 8, in-flight sweep:
 
-Scaling is sublinear: from 2 to 4 workers the large workload improves only about
-1.60x (12.9 → 20.7 GB/s). The single-thread NEON kernel already sustains about
-6.7 GB/s on this shape, so four workers would reach ~27 GB/s if compute scaled
-perfectly; the measured 20.7 GB/s indicates memory-bandwidth pressure and
-scheduler/dispatch overhead. Larger work units reduce scheduling and allocation
-cost without changing the numerical work:
+| in flight | sender GB/s | sender median / p95 ms | coroutine GB/s |
+|-----------|-------------|------------------------|----------------|
+| 1 | 18.13 | 0.456 / 0.816 | 20.18 |
+| 2 | 22.44 | 0.834 / 1.284 | 23.19 |
+| 4 | 24.23 | 1.612 / 2.020 | 23.91 |
+| 8 | 25.10 | 2.082 / 3.314 | 25.17 |
+
+One batch at a time is already 2.66x faster than sequential because a single
+batch is split across four workers; going from one to four in flight adds 34%
+by overlapping per-batch setup with useful work, and beyond four the curve
+flattens. Latency grows with the window because more batches share the same
+workers.
+
+**Work-unit size.** Large workload, four workers, four batches in flight:
 
 | rows per unit | sender GB/s | coroutine GB/s | sender allocs/batch | coroutine allocs/batch |
 |---------------|-------------|----------------|---------------------|------------------------|
-| 1             | 20.3        | 21.5           | 517.5               | 540.5                  |
-| 8             | 20.7        | 20.4           | 69.5                | 92.5                   |
-| 32            | 21.4        | 20.4           | 21.5                | 44.5                   |
+| 1  | 21.96 | 21.95 | 516.8 | 539.8 |
+| 8  | 24.23 | 23.91 | 68.8  | 91.8  |
+| 32 | 24.88 | 25.10 | 20.8  | 43.8  |
 
-(512x4096, four workers, four batches in flight; one representative run, so
-the throughput column is within noise of each other.) The allocation counts
-show the real trade-off: unit size 1 makes one kernel call and one error-slot
-allocation per row, while unit size 32 amortizes them over 32 rows. At large
-shapes that overhead is hidden by the numerical work; for small batches, where
-the whole payload is only 32K elements, choosing whole rows or blocks per unit
-is what keeps dispatch overhead from dominating.
+Unit size 1 gives the finest parallelism but allocates one error-slot vector
+per unit (512 units on this shape); unit size 32 amortizes that to about 21
+allocations per batch and is the best throughput in this run. The throughput is
+within a few percent across unit sizes at this shape, so the allocation counts
+are the clearest part of the trade-off.
 
-These are single-machine, single-run medians from a laptop without CPU pinning
-or thermal control. Repeated runs under load shifted the absolute throughput
-and the parallel speedup (roughly 2.0–3.1x for the largest case) but preserved
-the ordering: one worker is at best break-even with sequential, two to four
-workers win from 256x1024 upward (and already at 32K with four workers), and
-the coroutine stays within a few percent of the sender pipeline.
+**Coroutine overhead.** On the large workload (unit sizes 8 and 32, all worker
+counts and in-flight limits, 32 cases per run) the coroutine/sender throughput
+ratio had median 1.000 (run 1) and 0.998 (run 2); one case per run fell below
+0.91, on a different case each time, with a per-sample throughput spread of
+45–66% in that case. The proposal target (coroutine within 10% of the sender
+pipeline for sufficiently large tasks) is met in aggregate; the misses are
+consistent with the noisy tail of a laptop measurement rather than a
+systematic coroutine cost. The coroutine adds 23 allocations per batch over the
+sender pipeline (one task frame and its await machinery), independent of task
+size. On the smallest 32K workload the coroutine is 9–14% slower than the
+sender at four workers, because the fixed coroutine setup is comparable to the
+whole batch; that workload is below the "sufficiently large" caveat.
 
+**Peak memory and allocations.** The run pre-creates eight batches per sample,
+so tracked peak heap is dominated by their payload (input 4 B + output 1 B +
+scales 4 B per row): 1.25, 10.01 and 80.02 MiB for the three shapes, with
+measured peaks of 1.40–1.56, 11.03–11.25 and 88.04–88.34 MiB (10–12%
+overhead for pipeline state, coroutine frames, error slots and result/report
+vectors). The peak does not depend on the in-flight limit or the mode, because
+`run_batches` constructs every batch operation and every batch storage up
+front. Process peak RSS for the whole benchmark was 103.91 MiB. Allocations per
+batch at unit size 8 and four workers are 18.2/34.2/66.2 for sequential,
+20.8/36.8/68.8 for the sender and 43.8/59.8/91.8 for the coroutine (small,
+medium, large shape): the sender adds about 2.6 allocations over sequential and
+the coroutine 23 more than the sender.
 
-## 11. Generic-vs-specialized measurement (milestone 2)
+**Run-to-run variance.** Sequential baselines are stable (6.11/6.12, 6.70/6.69,
+6.82/6.81 GB/s across the two runs). Sender/coroutine throughput varies more:
+large workload at four workers and four in flight 24.23/24.22 GB/s and
+23.91/23.58 GB/s; medium workload at eight workers 20.38/19.51 GB/s. The
+per-sample p10–p90 spread exceeded 30% in 45 of 324 rows in run 1 and 42 in run
+2 (up to 91% in the noisiest small-shape case), which is why ratios and trends
+are the portable result. The kernel matrix is much more stable: per-element
+medians changed by less than 1% and all ratios by at most 0.008 between runs.
+
+## 11. Generic-vs-specialized measurement (milestone 4)
 
 ### 11.1 Specialized baseline
 
 `benchmarks/specialized_neon.hpp` contains a hand-specialized NEON
 implementation used only as a benchmark baseline. It is explicitly not part of
-the public API. It hard-codes per-row scaling, contiguous unpadded rows,
-fixed 32-column processing chunks (four unrolled 8-column groups), minimal
-validation and no error-slot allocation or policy dispatch. It reproduces the
-library's documented rounding points exactly (float64 division and scale,
-round-to-nearest-even E4M3FN encoding, float32 dequantization multiply), so the
-comparison isolates the cost of the generic structure rather than a numerical
-rule relaxation. Before timing, the benchmark verifies bit-identical quantized
-bytes, scales and dequantized floats between the specialized and generic SIMD
-paths for every shape.
+the public API. It hard-codes the scaling layout (one segment per row or
+fixed-size blocks), contiguous unpadded rows, fixed 32-column processing chunks
+(four unrolled 8-column groups), minimal validation and no error-slot
+allocation or policy dispatch. It reproduces the library's documented rounding
+points exactly (float64 division and scale, round-to-nearest-even E4M3FN
+encoding, float32 dequantization multiply), so the comparison isolates the cost
+of the generic structure rather than a numerical rule relaxation. Before
+timing, the benchmark verifies bit-identical quantized bytes, scales and
+dequantized floats between the specialized and generic SIMD paths for every
+shape and every scaling policy.
 
 ### 11.2 Method
 
-`benchmarks/bench.cpp` is deterministic: fixed seeds, shapes and run counts. Per
-case it runs 5 warm-up calls, then 11 timed samples; each sample repeats the
-kernel enough times to reach roughly 30 ms, and the reported value is the
+`benchmarks/bench.cpp` is deterministic: fixed seeds, shapes and run counts.
+Per case it runs 5 warm-up calls, then 21 timed samples; each sample repeats
+the kernel enough times to reach roughly 30 ms, and the reported value is the
 median per-element cost. Implementations in a case are sampled round-robin
-across the 11 rounds (with a rotating start) so a transient slow period or
+across the 21 rounds (with a rotating start) so a transient slow period or
 thermal drift affects all of them similarly instead of biasing whichever ran
-last. `spread%` is the p10–p90 range as a percentage of the median. Throughput
-counts the bytes read and written by one kernel call (input, output and
-scales) divided by the median time. A compiler barrier
-(`std::atomic_signal_fence`) around each call prevents dead-store elimination
-from removing measured work.
+last. `p95` is the nearest-rank 95th percentile of the same samples; `spread%`
+is the p10–p90 range as a percentage of the median. Throughput counts the bytes
+read and written by one kernel call (input, output and scales) divided by the
+median time. A compiler barrier (`std::atomic_signal_fence`) around each call
+prevents dead-store elimination from removing measured work.
 
 Shapes: 128x256 (32K elements), 256x1024 (262K), 512x4096 (2.1M). Policies:
-per-row and per-block with extents 32, 128 and 512. The per-row policy is the
-one the specialized baseline implements, so it carries the target check;
-per-block rows show the scaling-policy cost. Scalar backend rows are the
-reference baseline for scale.
+per-row and per-block with extents 32, 128 and 512. Every policy now has a
+matching specialized baseline, so the target check covers all four policy
+cases, not only per-row.
 
 Machine: Apple M1 MacBook Air (8 GB, 4 performance + 4 efficiency cores),
 macOS 27, Apple clang 21.0.0, Release build. Timings are single-run medians on a
 laptop without CPU pinning or thermal control; ratios are more meaningful than
-absolute numbers, and the benchmark should be rerun on the target machine.
+absolute numbers, and the benchmark should be rerun on the target machine. Two
+complete runs are committed under `benchmarks/results/`.
 
 ### 11.3 Per-row results (the proposal's target check)
 
-Median per-element cost in ns (lower is better) and effective throughput:
+Median (p95) per-element cost in ns and generic throughput:
 
-| shape       | op | scalar (ns, GB/s) | generic SIMD (ns, GB/s) | specialized SIMD (ns, GB/s) |
-|-------------|----|-------------------|--------------------------|------------------------------|
-| 128x256     | q  | 10.915, 0.46      | 0.788, 6.37              | 0.756, 6.63                  |
-| 128x256     | d  | 4.508, 1.11       | 0.427, 11.74             | 0.401, 12.50                 |
-| 256x1024    | q  | 10.710, 0.47      | 0.726, 6.89              | 0.709, 7.06                  |
-| 256x1024    | d  | 4.356, 1.15       | 0.399, 12.54             | 0.391, 12.81                 |
-| 512x4096    | q  | 10.696, 0.47      | 0.712, 7.02              | 0.703, 7.11                  |
-| 512x4096    | d  | 4.357, 1.15       | 0.393, 12.73             | 0.391, 12.80                 |
+| shape       | op | scalar | generic | specialized | ratio | generic GB/s |
+|-------------|----|--------|---------|-------------|-------|--------------|
+| 128x256     | q  | 11.216 | 0.787 (0.819) | 0.752 (0.756) | 1.047 | 6.37 |
+| 128x256     | d  | 4.476  | 0.427 (0.428) | 0.398 (0.399) | 1.073 | 11.76 |
+| 256x1024    | q  | 11.156 | 0.738 (0.739) | 0.728 (0.729) | 1.014 | 6.78 |
+| 256x1024    | d  | 4.429  | 0.405 (0.406) | 0.397 (0.398) | 1.020 | 12.35 |
+| 512x4096    | q  | 11.163 | 0.725 (0.728) | 0.725 (0.727) | 1.000 | 6.90 |
+| 512x4096    | d  | 4.435  | 0.400 (0.400) | 0.398 (0.399) | 1.005 | 12.51 |
 
-Generic/specialized execution-time ratios (proposal target: **≤ 1.10**):
+All six per-row cases meet the target; repeated runs produced per-row ratios
+between 1.000 and 1.073. The scalar reference is about 15x slower than the
+generic SIMD kernel for quantization and about 11x for dequantization,
+confirming that the vectorized conversion dominates the generic machinery.
 
-| shape    | quantize | dequantize |
-|----------|----------|------------|
-| 128x256  | 1.042    | 1.064      |
-| 256x1024 | 1.024    | 1.022      |
-| 512x4096 | 1.013    | 1.006      |
+### 11.4 Per-block scaling
 
-All six cases meet the target; repeated runs produced per-row ratios between
-1.004 and 1.072, also within the target. The scalar reference is about 15x
-slower than the generic SIMD kernel for quantization and about 11x slower for
-dequantization, confirming that the vectorized conversion dominates the generic
-machinery.
+Generic median (p95) ns per element and generic/specialized ratio. The
+specialized baseline uses the matching block extent:
 
-### 11.4 Per-block scaling cost
+| extent | shape    | op | generic | specialized | ratio |
+|--------|----------|----|---------|-------------|-------|
+| 128    | 128x256  | q  | 0.842 (0.843) | 0.793 (0.806) | 1.062 |
+| 128    | 128x256  | d  | 0.437 (0.440) | 0.401 (0.409) | 1.090 |
+| 128    | 256x1024 | q  | 0.833 (0.834) | 0.793 (0.795) | 1.050 |
+| 128    | 256x1024 | d  | 0.427 (0.427) | 0.399 (0.400) | 1.070 |
+| 128    | 512x4096 | q  | 0.836 (0.839) | 0.797 (0.800) | 1.049 |
+| 128    | 512x4096 | d  | 0.424 (0.426) | 0.401 (0.402) | 1.057 |
+| 512    | 128x256  | q  | 0.787 (0.790) | 0.753 (0.754) | 1.045 |
+| 512    | 128x256  | d  | 0.426 (0.428) | 0.399 (0.400) | 1.068 |
+| 512    | 256x1024 | q  | 0.751 (0.759) | 0.731 (0.732) | 1.027 |
+| 512    | 256x1024 | d  | 0.403 (0.403) | 0.398 (0.399) | 1.013 |
+| 512    | 512x4096 | q  | 0.750 (0.752) | 0.736 (0.738) | 1.019 |
+| 512    | 512x4096 | d  | 0.404 (0.405) | 0.399 (0.400) | 1.013 |
+| 32     | 128x256  | q  | 1.164 (1.170) | 1.012 (1.017) | 1.150 |
+| 32     | 128x256  | d  | 0.518 (0.519) | 0.409 (0.410) | 1.267 |
+| 32     | 256x1024 | q  | 1.133 (1.137) | 1.013 (1.016) | 1.118 |
+| 32     | 256x1024 | d  | 0.512 (0.513) | 0.407 (0.407) | 1.258 |
+| 32     | 512x4096 | q  | 1.134 (1.136) | 1.018 (1.020) | 1.114 |
+| 32     | 512x4096 | d  | 0.509 (0.511) | 0.408 (0.409) | 1.248 |
 
-Generic SIMD, same 512x4096 shape, quantize/dequantize ns per element:
+Extents 128 and 512 meet the target; extent 32 misses (1.11–1.15 for
+quantization, 1.25–1.27 for dequantization). The gap is systematic and is the
+cost of generic per-block work that the specialized baseline omits: scale
+validation, `std::span` construction, error-slot bookkeeping and the backend
+call boundary. The absolute cost is a few nanoseconds per block, so it is
+negligible per row but not per 32-element block; dequantization has less
+per-element work and therefore shows the largest relative gap. This is why the
+default extent is 128.
 
-| policy         | quantize | dequantize |
-|----------------|----------|------------|
-| per-row        | 0.712    | 0.393      |
-| per-block-512  | 0.737    | 0.402      |
-| per-block-128  | 0.819    | 0.421      |
-| per-block-32   | 1.118    | 0.502      |
+Generic per-block cost relative to per-row on 512x4096:
+
+| policy         | quantize | vs per-row | dequantize | vs per-row |
+|----------------|----------|------------|------------|------------|
+| per-row        | 0.725    | —          | 0.400      | —          |
+| per-block-512  | 0.750    | +3.4%      | 0.404      | +1.0%      |
+| per-block-128  | 0.836    | +15.3%     | 0.424      | +6.0%      |
+| per-block-32   | 1.134    | +56.4%     | 0.509      | +27.2%     |
 
 Smaller blocks pay more per element: the fixed cost of computing and validating
 one scale (vectorized max + double division) is amortized over fewer elements.
-At extent 32 the scale pass adds about 57% to quantization; at extent 128 it is
-about 15%, and at 512 it is within 4% of per-row. This is the expected trade-off
-of finer-grained scaling and is why the default extent is 128.
+This is the expected trade-off of finer-grained scaling.
 
 ### 11.5 Where the remaining generic gap comes from
 
@@ -844,10 +925,19 @@ The generic path performs work the specialized baseline skips: kernel
 validation (`std::expected` checks for shapes, strides, scale counts and scale
 values), one heap allocation per call for the row-local error slots, span
 construction and per-segment policy/backend calls. At 32K elements these fixed
-costs are visible (quantize 1.042, dequantize 1.064); at 2.1M elements the
-generic kernel is within 1.3% of the specialized one because the per-element
-SIMD work dominates. Note that the double-precision division is present in both
-implementations, so it is not a source of difference.
+costs are visible in per-row scaling (quantize 1.047, dequantize 1.073); at
+2.1M elements the generic kernel is within 0.5% of the specialized one because
+the per-element SIMD work dominates. The double-precision division is present
+in both implementations, so it is not a source of difference. The same fixed
+costs explain the per-block-32 miss: there are 65 536 blocks on the large
+shape, and each pays a few nanoseconds of generic per-block work.
+
+### 11.6 Alignment
+
+The benchmark repeats the 256x1024 per-row quantization with the input pointer
+shifted by 0–3 floats. Median cost: 0.739 ns/element at offset 0 and 0.744 at
+every misaligned offset, a worst-case ratio of 1.007 inside the run-to-run
+noise. The unaligned-load decision is therefore kept (see also §8.4).
 
 ## 12. Testing and reference vectors
 
@@ -948,7 +1038,7 @@ all 74 cases complete with zero TSan warnings.
   sufficient for the project's single development architecture; a dispatch
   layer is future work, not a kernel change.
 - **Unaligned SIMD accesses.** No aligned owning buffer is added; the measured
-  cost is about 0.6% (section 8.4). The trade-off is recorded so later layout
+  cost is about 0.7% (section 8.4). The trade-off is recorded so later layout
   work does not silently assume alignment.
 - **NEON only.** The SIMD backend targets AArch64 Advanced SIMD. On other
   architectures the scalar backend is the correctness reference and the only
@@ -963,12 +1053,22 @@ all 74 cases complete with zero TSan warnings.
 - **Partial output on late scale failure.** Validation that requires computing
   scales happens row by row; a failing custom policy may leave earlier rows
   written. The returned error is authoritative. Built-in policies cannot fail.
-- **Benchmark scope.** Milestone 2 measures the generic-vs-specialized kernel
-  comparison; milestone 3 adds the focused sequential/sender/coroutine
-  comparison (throughput, median/p95 batch latency, allocation counts) on one
-  machine with per-row scaling. The full milestone-4 matrix, peak-memory
-  measurement, dequantization and the design-trade-off report remain milestone
-  4, as specified by the proposal.
+- **Benchmark scope.** The kernel matrix covers all four scaling policies for
+  quantization and dequantization; the execution matrix covers per-row
+  quantization only, because the numerical work is identical across modes and
+  the kernel matrix already measures per-block and dequantization cost. All
+  measurements are from one unpinned laptop, so they identify trends rather
+  than portable absolute performance.
+- **Peak memory is defined, not accidental.** The tracked peak includes the
+  pre-created batch storage and excludes thread stacks and the loader; process
+  peak RSS is reported separately. Because the runner constructs every
+  operation state up front, peak memory scales with the number of submitted
+  batches, not with the in-flight limit. A streaming admission policy would
+  bound memory by the window (future work).
+- **The optional fused-SwiGLU stretch goal is not implemented.** It is
+  specified as future work in `docs/report.md` §8, with the test and
+  measurement work it would require, rather than being added at the end of the
+  final milestone.
 
 ## 14. Milestone plan
 
@@ -978,11 +1078,14 @@ all 74 cases complete with zero TSan warnings.
 2. **Milestone 2:** per-block scaling policy; NEON SIMD backend;
    generic-vs-specialized performance comparison; per-block and SIMD tests and
    reference vectors. *(merged)*
-3. **Milestone 3 (this revision):** pinned `stdexec`; sender/coroutine batch
-   interface; fixed-size thread pool; ownership, error and cancellation tests;
-   sequential/sender/coroutine comparison. *(this revision)*
-4. Full benchmark matrix and measurements (throughput, median/p95 latency, peak
-   memory, allocations), design-trade-off report, fused SwiGLU stretch goal.
+3. **Milestone 3:** pinned `stdexec`; sender/coroutine batch interface;
+   fixed-size thread pool; ownership, error and cancellation tests;
+   sequential/sender/coroutine comparison. *(merged)*
+4. **Milestone 4:** full kernel and execution matrices (median/p95 cost and
+   latency, throughput, tracked peak memory, allocation counts),
+   design-trade-off report, execution/cancellation demonstration and committed
+   measurement output. The optional fused-SwiGLU stretch goal is documented as
+   future work instead. *(this revision)*
 
 ## 15. Reproducing results
 
@@ -1002,11 +1105,13 @@ cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build-tsan
 ./build-tsan/tests/tilecpp_tests
 
-# Release build + both benchmarks
+# Release build + tests + demonstration + both benchmarks
 # (the first configure downloads the pinned stdexec archive)
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DTILECPP_WERROR=ON
 cmake --build build-release
+./build-release/tests/tilecpp_tests
+./build-release/examples/tilecpp_demo
 ./build-release/benchmarks/tilecpp_bench
 ./build-release/benchmarks/tilecpp_async_bench
 
