@@ -180,19 +180,19 @@ flight:
 
 | shape    | sequential median ms | sender w=4 median ms | coroutine w=4 median ms | sender w=4 / sequential (throughput) | coroutine / sender |
 |----------|----------------------|----------------------|-------------------------|--------------------------------------|---------------------|
-| 128x256  | 0.026                | 0.066                | 0.069                   | 1.27                                 | 0.949               |
-| 256x1024 | 0.198                | 0.255                | 0.253                   | 2.35                                 | 1.032               |
-| 512x4096 | 1.509                | 1.672                | 1.670                   | 2.67                                 | 1.010               |
+| 128x256  | 0.027                | 0.062                | 0.060                   | 1.32                                 | 1.064               |
+| 256x1024 | 0.196                | 0.252                | 0.252                   | 2.85                                 | 0.979               |
+| 512x4096 | 1.540                | 1.281                | 1.316                   | 3.08                                 | 0.983               |
 
 Coroutine-overhead target (coroutine throughput ≥ 0.91x the equivalent sender
 pipeline, i.e. within 10%):
 
 | case | coroutine/sender throughput | verdict |
 |------|------------------------------|---------|
-| 512x4096, unit 8, 4 workers, in flight 4 | 1.010 | pass |
-| 512x4096, unit 32, 4 workers, in flight 4 | 1.043 | pass |
+| 512x4096, unit 8, 4 workers, in flight 4 | 0.983 | pass |
+| 512x4096, unit 32, 4 workers, in flight 4 | 0.954 | pass |
 
-Repeat runs produced 0.948–1.019 on these cases. The coroutine adds 23
+Repeat runs produced 0.948–1.064 on these cases. The coroutine adds 23
 allocations per batch over the sender pipeline (one task frame and its await
 machinery), independent of task size.
 
@@ -201,14 +201,15 @@ batches in flight:
 
 | shape    | 1 worker | 2 workers | 4 workers |
 |----------|----------|-----------|-----------|
-| 128x256  | 0.86     | 1.28      | 1.28      |
-| 256x1024 | 0.97     | 1.68      | 2.34      |
-| 512x4096 | 0.80     | 1.89      | 2.76      |
+| 128x256  | 0.92     | 1.28      | 1.32      |
+| 256x1024 | 0.99     | 1.73      | 2.77      |
+| 512x4096 | 1.00     | 1.92      | 3.08      |
 
-One worker loses to sequential (scheduling/allocations without extra
-parallelism); two to four workers win from 256x1024 upward; 32K elements is the
-crossover region. Scaling from 2 to 4 workers is sublinear (large case:
-12.8 → 18.4 GB/s), consistent with memory-bandwidth and dispatch limits. Work
+One worker is at best break-even with sequential (scheduling/allocations
+without extra parallelism); two to four workers win from 256x1024 upward, and
+32K elements is the crossover region. Scaling from 2 to 4 workers is sublinear
+(large case: 12.9 → 20.7 GB/s), consistent with memory-bandwidth and dispatch
+limits. Work
 unit size mainly controls per-batch allocations: at 512x4096 with four workers,
 allocations per batch are 517.5 (unit 1), 69.5 (unit 8) and 21.5 (unit 32) for
 the sender, with coroutine adding 23 in each case; throughput at that size is

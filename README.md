@@ -282,18 +282,18 @@ in flight, unit size 8 rows):
 
 | shape    | sequential median ms | sender w=4 median ms | coroutine w=4 median ms | sender w=4 / sequential (throughput) | coroutine / sender |
 |----------|----------------------|----------------------|-------------------------|--------------------------------------|---------------------|
-| 128x256  | 0.026                | 0.066                | 0.069                   | 1.27                                 | 0.949               |
-| 256x1024 | 0.198                | 0.255                | 0.253                   | 2.35                                 | 1.032               |
-| 512x4096 | 1.509                | 1.672                | 1.670                   | 2.67                                 | 1.010               |
+| 128x256  | 0.027                | 0.062                | 0.060                   | 1.32                                 | 1.064               |
+| 256x1024 | 0.196                | 0.252                | 0.252                   | 2.85                                 | 0.979               |
+| 512x4096 | 1.540                | 1.281                | 1.316                   | 3.08                                 | 0.983               |
 
-With a single worker the pipeline is slightly slower than sequential
-(0.80–0.97x); two workers already win from 32K elements upward and reach 1.89x,
-and four workers reach 2.76x on the 2.1M-element workload. The proposal's
+With a single worker the pipeline is at best break-even with sequential
+(0.92–1.00x); two workers already win from 32K elements upward and reach 1.92x,
+and four workers reach 3.08x on the 2.1M-element workload. The proposal's
 coroutine-overhead target (within 10% of the sender pipeline for large tasks)
-is met: coroutine/sender throughput was 1.010 at unit size 8 and 1.043 at unit
-size 32; repeat runs spanned 0.948–1.019. The coroutine adds 23 allocations per
+is met: coroutine/sender throughput was 0.983 at unit size 8 and 0.954 at unit
+size 32; repeat runs spanned 0.948–1.064. The coroutine adds 23 allocations per
 batch over the sender pipeline, independent of task size. Scaling from 2 to 4
-workers is sublinear (12.8 → 18.4 GB/s), indicating memory-bandwidth and
+workers is sublinear (12.9 → 20.7 GB/s), indicating memory-bandwidth and
 dispatch limits. Method, full tables and limitations are in
 [docs/design.md](docs/design.md#10-execution-comparison-milestone-3) and
 [benchmarks/README.md](benchmarks/README.md).

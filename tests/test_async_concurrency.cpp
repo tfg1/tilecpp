@@ -451,6 +451,29 @@ TILECPP_TEST(async_no_child_survives_normal_completion) {
             gated_policy::completed());
 }
 
+TILECPP_TEST(async_oversized_unit_size_still_processes_every_block) {
+  // A unit size larger than the batch must not be clamped with an overflowing
+  // addition; every block still has to be processed exactly once.
+  async::thread_pool pool(2);
+  async::execution_options options;
+  options.workers = 2;
+  options.unit_size = std::numeric_limits<std::size_t>::max();
+  options.granularity = async::work_granularity::block;
+  options.max_batches_in_flight = 1;
+
+  const auto reference =
+      reference_quantize<per_block_scale<e4m3fn, 8>,
+                         tilecpp::scalar_backend>(
+          make_batch<per_block_scale<e4m3fn, 8>>(4, 21, 16U));
+  auto report = async::run_batches<per_block_scale<e4m3fn, 8>>(
+      pool,
+      make_batch_vector(make_batch<per_block_scale<e4m3fn, 8>>(4, 21, 16U)),
+      options, async::run_mode::sender);
+  CHECK(report.outcomes[0].is_delivered());
+  tilecpp_async_test::check_matches_reference(report.outcomes[0], reference,
+                                              "oversized block unit");
+}
+
 TILECPP_TEST(async_sequential_mode_uses_same_units_and_cancellation) {
   // Sequential mode is the reference for the asynchronous layer: it must honour
   // the same stage observer and the same stopped outcome without scheduling.

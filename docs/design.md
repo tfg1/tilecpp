@@ -676,9 +676,9 @@ One representative run on the machine above (Release, 2026-12-04), with
 
 | shape    | sequential median ms | sender w=1 median ms | sender w=4 median ms | coroutine w=4 median ms | sender w=4 / sequential (throughput) | coroutine / sender (throughput) |
 |----------|----------------------|----------------------|----------------------|-------------------------|--------------------------------------|----------------------------------|
-| 128x256  | 0.026                | 0.062                | 0.066                | 0.069                   | 1.27                                 | 0.949                            |
-| 256x1024 | 0.198                | 0.428                | 0.255                | 0.253                   | 2.35                                 | 1.032                            |
-| 512x4096 | 1.509                | 4.538                | 1.672                | 1.670                   | 2.67                                 | 1.010                            |
+| 128x256  | 0.027                | 0.062                | 0.062                | 0.060                   | 1.32                                 | 1.064                            |
+| 256x1024 | 0.196                | 0.413                | 0.252                | 0.252                   | 2.85                                 | 0.979                            |
+| 512x4096 | 1.540                | 3.359                | 1.281                | 1.316                   | 3.08                                 | 0.983                            |
 
 The `sender w=1` column has four batches in flight on one worker, so its
 per-batch latency includes sharing that worker; it is not the pipeline-overhead
@@ -686,20 +686,20 @@ measurement. With one batch in flight:
 
 | shape    | sequential ms | sender ms | coroutine ms | allocations sender / coroutine |
 |----------|---------------|-----------|--------------|--------------------------------|
-| 128x256  | 0.026         | 0.029     | 0.030        | 21.5 / 44.5                    |
-| 256x1024 | 0.198         | 0.198     | 0.203        | 37.5 / 60.5                    |
-| 512x4096 | 1.509         | 1.531     | 1.529        | 69.5 / 92.5                    |
+| 128x256  | 0.027         | 0.030     | 0.030        | 21.5 / 44.5                    |
+| 256x1024 | 0.196         | 0.200     | 0.201        | 37.5 / 60.5                    |
+| 512x4096 | 1.540         | 1.551     | 1.549        | 69.5 / 92.5                    |
 
-At 2.1M elements the sender pipeline is within 1.5% of sequential and the
-coroutine within 1.3%; at 32K elements the fixed dispatch and allocation cost is
-visible (about 10–15%). The coroutine costs **23 more allocations per batch**
+At 2.1M elements the sender pipeline is within 1% of sequential and the
+coroutine within 1.5%; at 32K elements the fixed dispatch and allocation cost is
+visible (about 10%). The coroutine costs **23 more allocations per batch**
 than the sender pipeline in every case (one task frame plus its await
 machinery), independent of the amount of numerical work.
 
 **Coroutine-overhead target.** On the large workload with four workers and four
-batches in flight the coroutine/sender throughput ratio was **1.010** at unit
-size 8 and **1.043** at unit size 32. Repeat runs of the same binary produced
-ratios between 0.948 and 1.019 for these cases. The proposal target (coroutine
+batches in flight the coroutine/sender throughput ratio was **0.983** at unit
+size 8 and **0.954** at unit size 32. Repeat runs of the same binary produced
+ratios between 0.948 and 1.064 for these cases. The proposal target (coroutine
 within 10% of the equivalent sender pipeline, i.e. ratio ≥ 0.91) was met in
 every run; the measured gap is a few percent, and the run-to-run spread of the
 laptop is of the same order, so the honest conclusion is that coroutine
@@ -713,29 +713,29 @@ worker pool:
 
 | shape    | 1 worker | 2 workers | 4 workers |
 |----------|----------|-----------|-----------|
-| 128x256  | 0.86     | 1.28      | 1.28      |
-| 256x1024 | 0.97     | 1.68      | 2.34      |
-| 512x4096 | 0.80     | 1.89      | 2.76      |
+| 128x256  | 0.92     | 1.28      | 1.32      |
+| 256x1024 | 0.99     | 1.73      | 2.77      |
+| 512x4096 | 1.00     | 1.92      | 3.08      |
 
-With a single worker the pipeline is *slower* than sequential (0.80–0.97x): it
-pays for scheduling and per-unit allocations without gaining parallelism. Two
-workers already win at 32K elements (1.28x) and win clearly from 256x1024
-upward (1.68x, 1.89x); four workers reach 2.76x at 2.1M elements. The 32K
-workload is the crossover region: its sequential time is only ~26 µs, so fixed
-costs are comparable to the useful work.
+With a single worker the pipeline is at best break-even with sequential
+(0.92–1.00x): it pays for scheduling and per-unit allocations without gaining
+parallelism. Two workers already win at 32K elements (1.28x) and win clearly
+from 256x1024 upward (1.73x, 1.92x); four workers reach 3.08x at 2.1M elements.
+The 32K workload is the crossover region: its sequential time is only ~27 µs,
+so fixed costs are comparable to the useful work.
 
 Scaling is sublinear: from 2 to 4 workers the large workload improves only about
-1.44x (12.8 → 18.4 GB/s). The single-thread NEON kernel already sustains about
+1.60x (12.9 → 20.7 GB/s). The single-thread NEON kernel already sustains about
 6.7 GB/s on this shape, so four workers would reach ~27 GB/s if compute scaled
-perfectly; the measured 18.4 GB/s indicates memory-bandwidth pressure and
+perfectly; the measured 20.7 GB/s indicates memory-bandwidth pressure and
 scheduler/dispatch overhead. Larger work units reduce scheduling and allocation
 cost without changing the numerical work:
 
 | rows per unit | sender GB/s | coroutine GB/s | sender allocs/batch | coroutine allocs/batch |
 |---------------|-------------|----------------|---------------------|------------------------|
-| 1             | 17.0        | 19.7           | 517.5               | 540.5                  |
-| 8             | 18.4        | 18.6           | 69.5                | 92.5                   |
-| 32            | 16.7        | 17.5           | 21.5                | 44.5                   |
+| 1             | 20.3        | 21.5           | 517.5               | 540.5                  |
+| 8             | 20.7        | 20.4           | 69.5                | 92.5                   |
+| 32            | 21.4        | 20.4           | 21.5                | 44.5                   |
 
 (512x4096, four workers, four batches in flight; one representative run, so
 the throughput column is within noise of each other.) The allocation counts
@@ -747,10 +747,10 @@ is what keeps dispatch overhead from dominating.
 
 These are single-machine, single-run medians from a laptop without CPU pinning
 or thermal control. Repeated runs under load shifted the absolute throughput
-and the parallel speedup (roughly 2.0–2.8x for the largest case) but preserved
-the ordering: one worker loses to sequential, two to four workers win from
-256x1024 upward, and the coroutine stays within a few percent of the sender
-pipeline.
+and the parallel speedup (roughly 2.0–3.1x for the largest case) but preserved
+the ordering: one worker is at best break-even with sequential, two to four
+workers win from 256x1024 upward (and already at 32K with four workers), and
+the coroutine stays within a few percent of the sender pipeline.
 
 
 ## 11. Generic-vs-specialized measurement (milestone 2)
@@ -902,7 +902,7 @@ The suite is also built and run with
 `-DTILECPP_SANITIZE=ON` (ASan + UBSan, `-fno-sanitize-recover=undefined`) and
 `-DTILECPP_SANITIZE_THREAD=ON` (TSan). Since milestone 3 the TSan run covers
 real worker threads, the batch window, shared batch storage and cancellation;
-all 73 cases complete with zero TSan warnings.
+all 74 cases complete with zero TSan warnings.
 
 ## 13. Decisions and limitations
 

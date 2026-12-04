@@ -185,8 +185,11 @@ void run_block_unit(pipeline_state& state, std::size_t unit) {
   batch_storage& storage = *state.storage;
   const std::size_t first = unit * state.options.unit_size;
   const std::size_t total = storage.rows * storage.blocks;
+  // `unit_size` is caller-supplied and may exceed the outstanding block count;
+  // add only the blocks that remain so the addition cannot overflow size_t.
+  const std::size_t remaining = total - first;
   const std::size_t last =
-      std::min(first + state.options.unit_size, total);
+      first + std::min(state.options.unit_size, remaining);
   const std::size_t extent = ScalePolicy::block_extent(storage.columns);
 
   for (std::size_t index = first; index < last; ++index) {
