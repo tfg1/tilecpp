@@ -8,3 +8,12 @@ add_custom_target(tilecpp_bench_run
   DEPENDS tilecpp_bench
   COMMENT "Running the TileCpp generic-vs-specialized micro-benchmark"
 )
+
+add_executable(tilecpp_async_bench async_bench.cpp)
+target_link_libraries(tilecpp_async_bench PRIVATE tilecpp)
+
+add_custom_target(tilecpp_async_bench_run
+  COMMAND $<TARGET_FILE:tilecpp_async_bench>
+  DEPENDS tilecpp_async_bench
+  COMMENT "Running the TileCpp sequential/sender/coroutine comparison"
+)

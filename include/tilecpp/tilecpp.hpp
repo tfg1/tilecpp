@@ -3,6 +3,7 @@
 /// \file
 /// Umbrella header for the TileCpp public interface.
 
+#include "tilecpp/async.hpp"
 #include "tilecpp/buffer.hpp"
 #include "tilecpp/error.hpp"
 #include "tilecpp/execution/backend.hpp"

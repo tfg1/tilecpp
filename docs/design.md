@@ -1,13 +1,13 @@
 # TileCpp design
 
 This document records the architecture, the explicit numerical policies and the
-milestone-2 measurements of TileCpp. It is the reference for the coroutine and
-benchmark-harness milestones that follow.
+milestone-2/3 measurements of TileCpp. It is the reference for the remaining
+benchmark-harness milestone.
 
 ## 1. Scope
 
 Milestone 1 delivered a dependency-free, scalar numerical core. Milestone 2
-adds:
+added:
 
 - the per-block scaling policy, alongside the per-row policy, with configurable
   (compile-time) block extent and trailing partial blocks;
@@ -20,10 +20,25 @@ adds:
 - generated per-block reference vectors, SIMD differential tests and the
   documentation of the alignment decision.
 
-Out of scope for this milestone: the `stdexec`/coroutine batch interface, thread
-pool, cancellation and ownership work (milestone 3); the full benchmark matrix
-(worker counts, sender vs coroutine, p95 latency, allocations) and report
-(milestone 4); fused SwiGLU.
+Milestone 3 adds:
+
+- NVIDIA **stdexec** pinned to one immutable commit, consumed as a header-only
+  dependency and documented in `third_party/stdexec/`;
+- an owning **batch** type and an asynchronous execution layer built from
+  stdexec senders on a fixed-size CPU thread pool, plus a sender-aware
+  coroutine **task** that composes the same stages with `co_await`;
+- whole-row and whole-block scheduling granularity, a configurable limit on
+  batches in flight, and the ownership, error, cancellation and
+  structured-concurrency invariants that go with them;
+- concurrency tests (injected delays, errors and cancellation at every stage)
+  that are clean under ASan+UBSan and meaningful under TSan;
+- a sequential-vs-sender-vs-coroutine comparison with throughput,
+  median/p95 batch latency and allocation counts, including the proposal's
+  coroutine-overhead target check.
+
+Out of scope for this milestone: the full milestone-4 measurement matrix and
+report (multi-node/size sweeps, peak memory, fused SwiGLU) and new numerical or
+SIMD work.
 
 ## 2. Layers
 
@@ -38,6 +53,18 @@ pool, cancellation and ownership work (milestone 3); the full benchmark matrix
  numerical policy   scaling policy   execution policy
  (e4m3fn)           (per_row_scale,  (sequential; names a conversion
                      per_block_scale) backend: scalar or NEON)
+
+ batch<ScalePolicy>        owns input/output/scales, move-only
+        |                  (milestone 3)
+        +--> execution_options: workers, row|block granularity, unit size,
+        |                        max batches in flight
+        |
+ sender pipeline           schedule -> prepare -> bulk quantize -> deliver
+        |                  (stdexec senders; errors -> error channel,
+        |                   cancellation -> stopped channel)
+        +--> stdexec::task     the same stage senders composed with co_await
+        |
+ thread_pool               fixed-size CPU pool (stdexec static_thread_pool)
 ```
 
 - **Numerical computation** lives behind a numerical-policy type: storage type,
@@ -51,6 +78,10 @@ pool, cancellation and ownership work (milestone 3); the full benchmark matrix
 - **Scaling** lives in a scaling-policy type. The kernel tiles a row into
   `block_count` segments of at most `block_extent` elements, calls `segment
   scale` per segment and stores the scales row-major.
+- **Asynchronous execution** lives in `tilecpp::async`: a batch owns its
+  storage, a stage pipeline schedules work units on a fixed-size pool, and a
+  coroutine task composes the same stages. It does not change any numerical
+  rule; the sequential kernel remains the reference.
 
 These axes are independent template parameters. A mismatch detectable from
 types (wrong output element type, policy missing a required operation, execution
@@ -235,6 +266,14 @@ scales, but dequantization of caller-supplied scales can fail mid-way. Row-local
 error slots make the reporting data-race free for a concurrent execution
 policy.
 
+The asynchronous layer keeps the same error values but changes the transport:
+stage senders deliver `tilecpp::error` on the sender error channel, the
+coroutine task turns a caught `tilecpp::error` into a failed `batch_outcome`, and
+the batch runner exposes it through the same outcome. No exception leaves a
+pipeline; a throwing user backend or scale policy is contained per work unit.
+Cancellation is not an error: it uses the distinct stopped completion /
+`batch_status::stopped` outcome and never produces a `batch_result`.
+
 Compile-time contracts:
 
 - `numerical_policy`: storage type, `encode`, `decode`, `max_finite`, `name`;
@@ -261,10 +300,18 @@ void for_each_row(std::size_t rows, Function&& function) const;
 The contract is: invoke `function(row)` exactly once for every row index and
 return only after all invocations complete. Rows own disjoint output bytes,
 scale slots and padding, so executing rows concurrently is safe at the kernel
-level. This milestone ships the sequential execution policies (`sequential`
-and, on AArch64, `sequential_neon`); the thread-pool policy planned for
-milestone 3 implements the same contract and can be parameterized by the same
-backends. Error slots are row-local for the same reason.
+level. The library ships the sequential execution policies (`sequential` and,
+on AArch64, `sequential_neon`). Error slots are row-local for the same reason.
+
+The milestone-3 asynchronous layer does **not** add a thread-pool
+`for_each_row` implementation. It parallelizes one level above the kernel: it
+tiles a batch into work units and schedules those units on stdexec's fixed-size
+`static_thread_pool`, and each unit calls the existing sequential kernel (row
+granularity) or the same backend operations (block granularity). This keeps the
+kernel free of threading primitives and avoids two competing nested schedulers;
+`for_each_row` inside a unit stays sequential. A future execution policy that
+parallelizes rows directly could implement the same contract, but it would have
+to coordinate with the outer batch scheduler to avoid oversubscription.
 
 An execution policy also names a conversion backend:
 
@@ -379,9 +426,336 @@ material penalty on this AArch64 core (a later run measured 1.012). An aligned
 allocator would add API surface and copying without a performance benefit; it is
 recorded here as a deliberate non-goal.
 
-## 9. Generic-vs-specialized measurement (milestone 2)
+## 9. Asynchronous batch layer (milestone 3)
 
-### 9.1 Specialized baseline
+### 9.1 Dependency and build integration
+
+The sender/receiver vocabulary, the sender-aware coroutine task and the CPU
+thread pool come from NVIDIA **stdexec**, pinned to the immutable commit
+`fc5937a544db908edbde37c9aa67b8d308e6a788` (the v0.11.0 release line). The
+top-level CMake project fetches the commit archive with `FetchContent` and
+verifies its SHA-256 digest; `third_party/stdexec/README.md` records the pin,
+the license and the offline override. stdexec's own CMake project is not
+added: it downloads additional RAPIDS tooling, while TileCpp needs only its
+public headers. The headers are a `SYSTEM` include directory, so TileCpp's
+strict warning set applies to its own code and not to the dependency.
+
+This is the only third-party dependency. It is a build-time dependency; the
+library's compiled interfaces are header-only additions to TileCpp.
+
+### 9.2 Types and responsibilities
+
+```text
+batch<ScalePolicy>          move-only owner of input, output and scales
+  create(rows, columns)     validates layout and overflow once, up front
+  input()                   mutable view, before submission only
+  input() const             read-only view used by the stages
+  quantized() / scales()    read-only views (diagnostics)
+
+batch_result                immutable, shared ownership of delivered storage
+  quantized()                matrix_view<const uint8_t>
+  scales()                   span<const float>
+  block_count()              ScalePolicy layout snapshot
+
+batch_outcome               delivered | failed | stopped
+  result / failure         exactly one is engaged, or neither for stopped
+
+execution_options           workers, row|block granularity, unit size,
+                            max_batches_in_flight, stage observer
+```
+
+A `batch` is the only owner of its three buffers. `run_batch_sequential`,
+`quantize_batch_sender` and `quantize_batch_task` all take the batch **by
+value** and move its storage into the operation state or coroutine frame. The
+operation keeps that storage alive until its terminal completion; a delivered
+`batch_result` shares the same `shared_ptr` storage and therefore outlives the
+run. A failed or stopped outcome holds no result and releases the storage with
+itself.
+
+The scale layout is entirely the `ScalePolicy`'s: `batch::create` calls the
+same `validate_scale_layout` helper as the synchronous kernels and allocates
+`rows * ScalePolicy::block_count(columns)` scale slots. Padding is not part of
+the batch layout (batches are contiguous), so every view has stride
+`columns`; padded caller views remain supported by the synchronous kernels.
+
+### 9.3 Work units and scheduling granularity
+
+The asynchronous layer tiles a batch into work units and schedules those units
+on the pool:
+
+- **row granularity** (default): a unit is `unit_size` complete rows. The unit
+  calls the unchanged `quantize_rows<e4m3fn, ScalePolicy,
+  sequential_execution<Backend>>` on a sub-view of the batch
+  (`unit_size x columns` input/output, the corresponding scale slice). This is
+  the path that literally reuses the milestone-1/2 kernel.
+- **block granularity**: a unit is `unit_size` consecutive `ScalePolicy`
+  blocks, each a `(row, block)` cell. The unit computes the block scale with
+  the same `conversion_backend::segment_scale` and writes the same disjoint
+  bytes with `quantize_block` that the kernel's inner loop calls. Trailing
+  partial blocks are ordinary units.
+
+Both granularities satisfy the ownership rule: a unit contains complete rows or
+complete scale blocks, so its output bytes, scale slots and padding are
+disjoint from every other unit's. `unit_count` is computed once when the
+operation state is created; the per-unit error slots are allocated then, before
+any work is scheduled. `unit_size` is the only scheduling knob: a small unit
+size increases parallelism and dispatch overhead; a large one amortizes task
+and kernel-call overhead at the cost of coarser load balance.
+
+### 9.4 Stage pipeline
+
+The sender path builds one stdexec pipeline per batch:
+
+```text
+schedule(pool)
+  | let_value(prepare)      validate options and ownership; observe(prepare);
+  |                         cancellation before any work -> set_stopped
+  | then(observe(quantize), | mark cancellation observed before the bulk join
+  | bulk(stdexec::par, N, unit_fn)
+  | let_value(join)         cancellation -> stopped; first unit error -> error;
+  |                         otherwise -> state value
+  | let_value(deliver)      observe(deliver); final cancellation check;
+                            set_value(batch_result) or set_stopped
+```
+
+`stdexec::bulk` on the pool's domain is the join point: it completes only after
+every work unit has finished, so `deliver` cannot run while a child still
+touches the batch. The `let_value` continuations return a
+`variant_sender` over value/error/stopped, which is how the pipeline has the
+three distinct completion channels without exceptions.
+
+Errors are `tilecpp::error` values on the sender's error channel. The only way
+an exception can be produced inside a work unit is a throwing user-supplied
+backend or scale policy; `run_unit_guarded` catches it and records it in that
+unit's error slot, so it cannot escape `bulk` and terminate a worker. After the
+join, the **lowest-index failing unit** is reported, which is deterministic
+even though units run concurrently. A failed batch is withheld: `deliver` is
+never reached on the error path.
+
+### 9.5 Coroutine task
+
+`quantize_batch_task` returns `stdexec::task<batch_outcome>` and `co_await`s the
+same three stage senders:
+
+```text
+try {
+  co_await prepare_stage;
+  co_await quantize_stage;
+  co_return batch_outcome::delivered(co_await deliver_stage);
+} catch (const tilecpp::error& failure) {
+  co_return batch_outcome::failed(failure);
+}
+```
+
+The coroutine task reports validation errors as a failed value outcome because
+that is how it surfaces a result to its receiver; cancellation propagates as the
+task's distinct stopped completion. The coroutine frame owns the shared batch
+storage; it is destroyed only after the awaited stages complete, so the same
+lifetime rule holds without a separate operation-state object. Both
+`quantize_batch_sender` and `quantize_batch_task` are ordinary senders: they can
+be connected to the batch runner, awaited from another coroutine, or consumed by
+`stdexec::sync_wait`.
+
+### 9.6 Thread pool and batch window
+
+`async::thread_pool` wraps `exec::static_thread_pool`: a fixed number of worker
+threads (at least one) and a P2300 scheduler. The pool's bulk algorithm
+distributes the batch's unit shape over the workers; TileCpp does not add a
+work-stealing layer or a second scheduler. The pool object must outlive every
+operation started on it.
+
+`run_batches` is the batch runner. stdexec operation states are not movable, so
+the runner constructs all of them up front (one per submitted batch) and starts
+at most `max_batches_in_flight` at a time. A terminal receiver records the
+outcome, its completion time and a completion counter; the runner admits the
+next batch as each completion arrives and tracks the peak number in flight.
+Outcomes and execution latencies are returned in submission order. Sequential
+mode uses the same unit functions and stage observer but no scheduler.
+
+Latency in the report is measured from the moment a batch's operation is
+started to its terminal completion. Batches waiting for an in-flight slot are
+not included in their own latency; wall time, throughput and the peak count
+describe the pipeline as a whole. (The benchmark documents this definition.)
+
+### 9.7 Ownership, error and cancellation invariants
+
+1. **Storage ownership.** The operation state or coroutine frame holds the only
+   owning reference to the batch storage from submission to completion. A
+   delivered `batch_result` shares ownership afterwards. Result views are
+   read-only.
+2. **Immutable inputs.** Stage code observes `matrix_view<const float>` only; the
+   mutable input view exists on `batch` before submission. Workers never write
+   input memory.
+3. **Disjoint writes.** Row units own complete rows; block units own complete
+   scale blocks. Every output byte and every scale slot has exactly one writer,
+   so no synchronization is needed in the kernels. This is checked by
+   bit-identical comparisons with the synchronous reference under ASan and
+   TSan.
+4. **Asynchronous errors.** A validation failure from any stage reaches the
+   terminal receiver through the sender error channel as `tilecpp::error`.
+   Worker exceptions are contained per unit. A batch with any failed unit has no
+   delivered result; later batches continue.
+5. **Distinct stopped outcome.** Cancellation is a `std::stop_token` and is
+   checked cooperatively: before scheduling, at the start of every work unit,
+   and once more before delivery. A unit that observes a stop request skips its
+   work; the join still waits for every unit that already started. A batch
+   cancelled before delivery is reported as stopped, never as success, and has
+   no result even if some units completed. If cancellation and an error are
+   both observed, stopped wins, because the batch was not completed normally.
+6. **Structured completion.** `bulk` joins all children before the parent
+   continues. `run_batches` returns only after every started operation has
+   completed; after it returns, no batch work is running on the pool.
+7. **Partial internal state.** A cancelled or failed batch may have partially
+   written output and scale buffers. They are reachable only through the batch
+   object that the operation owned (not through any result) and are released
+   with the outcome.
+
+The optional `stage_observer` runs at the start of each stage on the executing
+thread (a pool worker, or the caller in sequential mode). It exists for tests
+and for the benchmark's stage instrumentation; with several batches in flight
+it can be invoked concurrently, so it must be thread-safe, must not throw and
+must not outlive the run. The tests use it to request cancellation
+deterministically at exactly one stage, and a gated scale policy to cancel while
+a child unit is genuinely in flight.
+
+### 9.8 Limits
+
+- Cancellation is cooperative, not preemptive: a unit already inside a long
+  kernel or user policy runs to completion. This is deliberate; the join must
+  wait for it before releasing storage.
+- The runner starts operation states in submission order and never reorders
+  them. There is no priority or work stealing across batches.
+- The block-unit path calls the backend directly rather than a separate
+  block-level kernel; it shares the numerical code with the kernel but not a
+  function boundary. Row units use the kernel itself.
+- `exec::static_thread_pool` is stdexec's implementation; the milestone does
+  not claim to implement a scheduler from scratch.
+
+## 10. Execution comparison (milestone 3)
+
+### 10.1 Method
+
+`benchmarks/async_bench.cpp` compares sequential execution, the sender pipeline
+and the coroutine task on identical per-row E4M3FN quantization work. The same
+input buffers, scaling rules and conversion backend are used in every mode
+(`vectorized_sequential`: NEON on the measurement machine, the scalar reference
+elsewhere), and before timing starts the benchmark verifies that the three
+modes produce bit-identical quantized bytes and scales. A short CPU/pipeline
+warm-up runs before the first case is recorded so frequency ramp does not bias
+whichever case happens to be first.
+
+The measurement is deterministic in its inputs and its sample structure:
+
+- shapes: 128x256 (32K elements), 256x1024 (262K), 512x4096 (2.1M);
+- rows per work unit: 1, 8 and 32;
+- worker counts: 1, 2 and 4 (Apple M1, 4 performance + 4 efficiency cores);
+- batches in flight: 1 and 4;
+- four batches per sample, three warm-up samples, fifteen timed samples; each
+  timed round runs sequential, sender and coroutine with a rotating order, so
+  drift and thermal effects do not systematically favour one mode.
+
+Throughput counts the input (4 B), output (1 B) and scale (4 B per row) moved by
+one batch and divides by the measured wall time. Batch latency is measured from
+operation start to terminal completion (batches waiting for an in-flight slot
+are excluded from their own latency, as documented above), and the reported
+median and p95 pool all batches from all timed samples. Allocation counts come
+from a benchmark-local replacement of the global allocation functions, so they
+include stdexec operation states, coroutine frames, pipeline nodes and the
+kernel's per-call error slots, not only TileCpp buffers; batch construction and
+input filling happen before the timed region and are excluded.
+
+Machine: Apple M1 MacBook Air (8 GB, 4 performance + 4 efficiency cores),
+macOS 27, Apple clang 21.0.0, Release build. As with the milestone-2
+measurements, the machine is a laptop without CPU pinning or thermal control;
+ratios and the shape of the curves are more meaningful than absolute numbers.
+
+### 10.2 Results
+
+One representative run on the machine above (Release, 2026-12-04), with
+`unit_size = 8` rows and four batches in flight:
+
+| shape    | sequential median ms | sender w=1 median ms | sender w=4 median ms | coroutine w=4 median ms | sender w=4 / sequential (throughput) | coroutine / sender (throughput) |
+|----------|----------------------|----------------------|----------------------|-------------------------|--------------------------------------|----------------------------------|
+| 128x256  | 0.027                | 0.062                | 0.062                | 0.060                   | 1.32                                 | 1.064                            |
+| 256x1024 | 0.196                | 0.413                | 0.252                | 0.252                   | 2.85                                 | 0.979                            |
+| 512x4096 | 1.540                | 3.359                | 1.281                | 1.316                   | 3.08                                 | 0.983                            |
+
+The `sender w=1` column has four batches in flight on one worker, so its
+per-batch latency includes sharing that worker; it is not the pipeline-overhead
+measurement. With one batch in flight:
+
+| shape    | sequential ms | sender ms | coroutine ms | allocations sender / coroutine |
+|----------|---------------|-----------|--------------|--------------------------------|
+| 128x256  | 0.027         | 0.030     | 0.030        | 21.5 / 44.5                    |
+| 256x1024 | 0.196         | 0.200     | 0.201        | 37.5 / 60.5                    |
+| 512x4096 | 1.540         | 1.551     | 1.549        | 69.5 / 92.5                    |
+
+At 2.1M elements the sender pipeline is within 1% of sequential and the
+coroutine within 1.5%; at 32K elements the fixed dispatch and allocation cost is
+visible (about 10%). The coroutine costs **23 more allocations per batch**
+than the sender pipeline in every case (one task frame plus its await
+machinery), independent of the amount of numerical work.
+
+**Coroutine-overhead target.** On the large workload with four workers and four
+batches in flight the coroutine/sender throughput ratio was **0.983** at unit
+size 8 and **0.954** at unit size 32. Repeat runs of the same binary produced
+ratios between 0.948 and 1.064 for these cases. The proposal target (coroutine
+within 10% of the equivalent sender pipeline, i.e. ratio ≥ 0.91) was met in
+every run; the measured gap is a few percent, and the run-to-run spread of the
+laptop is of the same order, so the honest conclusion is that coroutine
+composition is within the target but not measurably cheaper than the sender
+pipeline either. The coroutine's extra 23 allocations are visible in the
+allocation counts but do not dominate at large task sizes.
+
+**Where parallel execution starts to pay off.** Sender throughput at unit size 8
+and four batches in flight, relative to the sequential baseline on the same
+worker pool:
+
+| shape    | 1 worker | 2 workers | 4 workers |
+|----------|----------|-----------|-----------|
+| 128x256  | 0.92     | 1.28      | 1.32      |
+| 256x1024 | 0.99     | 1.73      | 2.77      |
+| 512x4096 | 1.00     | 1.92      | 3.08      |
+
+With a single worker the pipeline is at best break-even with sequential
+(0.92–1.00x): it pays for scheduling and per-unit allocations without gaining
+parallelism. Two workers already win at 32K elements (1.28x) and win clearly
+from 256x1024 upward (1.73x, 1.92x); four workers reach 3.08x at 2.1M elements.
+The 32K workload is the crossover region: its sequential time is only ~27 µs,
+so fixed costs are comparable to the useful work.
+
+Scaling is sublinear: from 2 to 4 workers the large workload improves only about
+1.60x (12.9 → 20.7 GB/s). The single-thread NEON kernel already sustains about
+6.7 GB/s on this shape, so four workers would reach ~27 GB/s if compute scaled
+perfectly; the measured 20.7 GB/s indicates memory-bandwidth pressure and
+scheduler/dispatch overhead. Larger work units reduce scheduling and allocation
+cost without changing the numerical work:
+
+| rows per unit | sender GB/s | coroutine GB/s | sender allocs/batch | coroutine allocs/batch |
+|---------------|-------------|----------------|---------------------|------------------------|
+| 1             | 20.3        | 21.5           | 517.5               | 540.5                  |
+| 8             | 20.7        | 20.4           | 69.5                | 92.5                   |
+| 32            | 21.4        | 20.4           | 21.5                | 44.5                   |
+
+(512x4096, four workers, four batches in flight; one representative run, so
+the throughput column is within noise of each other.) The allocation counts
+show the real trade-off: unit size 1 makes one kernel call and one error-slot
+allocation per row, while unit size 32 amortizes them over 32 rows. At large
+shapes that overhead is hidden by the numerical work; for small batches, where
+the whole payload is only 32K elements, choosing whole rows or blocks per unit
+is what keeps dispatch overhead from dominating.
+
+These are single-machine, single-run medians from a laptop without CPU pinning
+or thermal control. Repeated runs under load shifted the absolute throughput
+and the parallel speedup (roughly 2.0–3.1x for the largest case) but preserved
+the ordering: one worker is at best break-even with sequential, two to four
+workers win from 256x1024 upward (and already at 32K with four workers), and
+the coroutine stays within a few percent of the sender pipeline.
+
+
+## 11. Generic-vs-specialized measurement (milestone 2)
+
+### 11.1 Specialized baseline
 
 `benchmarks/specialized_neon.hpp` contains a hand-specialized NEON
 implementation used only as a benchmark baseline. It is explicitly not part of
@@ -395,7 +769,7 @@ rule relaxation. Before timing, the benchmark verifies bit-identical quantized
 bytes, scales and dequantized floats between the specialized and generic SIMD
 paths for every shape.
 
-### 9.2 Method
+### 11.2 Method
 
 `benchmarks/bench.cpp` is deterministic: fixed seeds, shapes and run counts. Per
 case it runs 5 warm-up calls, then 11 timed samples; each sample repeats the
@@ -420,7 +794,7 @@ macOS 27, Apple clang 21.0.0, Release build. Timings are single-run medians on a
 laptop without CPU pinning or thermal control; ratios are more meaningful than
 absolute numbers, and the benchmark should be rerun on the target machine.
 
-### 9.3 Per-row results (the proposal's target check)
+### 11.3 Per-row results (the proposal's target check)
 
 Median per-element cost in ns (lower is better) and effective throughput:
 
@@ -447,7 +821,7 @@ slower than the generic SIMD kernel for quantization and about 11x slower for
 dequantization, confirming that the vectorized conversion dominates the generic
 machinery.
 
-### 9.4 Per-block scaling cost
+### 11.4 Per-block scaling cost
 
 Generic SIMD, same 512x4096 shape, quantize/dequantize ns per element:
 
@@ -464,7 +838,7 @@ At extent 32 the scale pass adds about 57% to quantization; at extent 128 it is
 about 15%, and at 512 it is within 4% of per-row. This is the expected trade-off
 of finer-grained scaling and is why the default extent is 128.
 
-### 9.5 Where the remaining generic gap comes from
+### 11.5 Where the remaining generic gap comes from
 
 The generic path performs work the specialized baseline skips: kernel
 validation (`std::expected` checks for shapes, strides, scale counts and scale
@@ -475,7 +849,7 @@ generic kernel is within 1.3% of the specialized one because the per-element
 SIMD work dominates. Note that the double-precision division is present in both
 implementations, so it is not a source of difference.
 
-## 10. Testing and reference vectors
+## 12. Testing and reference vectors
 
 The C++ suite is dependency-free (`tests/test_harness.hpp`). It covers:
 
@@ -491,7 +865,17 @@ The C++ suite is dependency-free (`tests/test_harness.hpp`). It covers:
   rows and tail blocks, plus the vectorized scale reduction;
 - direct comparison of the NEON conversions with the committed Python reference
   vectors and an opt-in exhaustive all-float32 encoder test;
-- a compile-time section (`static_assert`) for policy concepts and backends.
+- the milestone-3 batch layer: `batch` layout/validation/overflow, sequential
+  and asynchronous bit-identity against the whole-matrix kernel for per-row and
+  per-block scaling, scalar and SIMD backends, row and block granularity, and
+  result storage that outlives its run;
+- concurrency semantics with deterministic synchronization: the in-flight limit
+  and worker bound, cancellation at prepare/quantize/deliver (including while a
+  gated child work unit is in flight), error injection in one batch while later
+  batches are delivered, no result for failed/stopped batches, late results
+  dropped, stage ordering, and no child work unit surviving its parent;
+- a compile-time section (`static_assert`) for policy concepts, backends, and
+  the public asynchronous entry points being senders.
 
 The Python reference (`tools/tilecpp_reference.py`, standard library only) is
 deliberately independent of the C++ algorithm: encoding decisions are made with
@@ -516,14 +900,45 @@ milestone-2 generator.
 
 The suite is also built and run with
 `-DTILECPP_SANITIZE=ON` (ASan + UBSan, `-fno-sanitize-recover=undefined`) and
-`-DTILECPP_SANITIZE_THREAD=ON` (TSan; meaningful once concurrency lands).
+`-DTILECPP_SANITIZE_THREAD=ON` (TSan). Since milestone 3 the TSan run covers
+real worker threads, the batch window, shared batch storage and cancellation;
+all 74 cases complete with zero TSan warnings.
 
-## 11. Decisions and limitations
+## 13. Decisions and limitations
 
-- **No external dependencies.** The project uses the C++23 standard library
-  and, on AArch64, the platform `<arm_neon.h>`; no vendored SIMD library and no
-  network access. Test vectors are plain text rather than JSON to keep the test
-  harness dependency-free.
+- **One pinned external dependency.** Milestones 1–2 were dependency-free;
+  milestone 3 requires NVIDIA stdexec (Apache-2.0 with LLVM exceptions),
+  fetched at configure time from an immutable commit archive with a SHA-256
+  digest. A clean configure therefore needs network access once; an offline
+  build can point `FETCHCONTENT_SOURCE_DIR_STDEXEC` at an extracted copy. No
+  other third-party code is added, and the test harness and Python reference
+  remain dependency-free.
+- **stdexec instead of a home-grown sender/coroutine library.** The proposal
+  names the C++26 sender/receiver model through NVIDIA's reference
+  implementation. Using its sender algorithms, `stdexec::task` and
+  `exec::static_thread_pool` keeps the novel code focused on batch ownership,
+  granularity, cancellation and measurement rather than reimplementing
+  P2300. The pin is recorded in `third_party/stdexec/`.
+- **Asynchronous layer above the kernel, not inside it.** The thread pool
+  schedules whole work units; each unit still calls the sequential kernel (or
+  the same backend operations). This reuses the kernels unchanged, avoids
+  nested schedulers, and keeps `for_each_row` cheap. The cost is one
+  kernel-call/validation boundary per unit, which is why `unit_size` matters.
+- **Cooperative cancellation only.** A cancellation request is observed before
+  scheduling, between work units and before delivery. There is no
+  mid-kernel interrupt: the parent waits for started units before releasing
+  storage. This is the only safe ownership rule, and it keeps the kernels free
+  of cancellation checks.
+- **Distinct stopped outcome, not an error.** Cancellation is reported as
+  `batch_status::stopped` / the sender stopped channel, never as
+  `tilecpp::error`, and never as a delivered result. If cancellation and a
+  unit error are both observed, stopped wins because the batch was not
+  completed normally.
+- **Latency definition.** The batch runner measures execution latency from
+  operation start to terminal completion. Queueing behind the in-flight limit
+  is reflected in wall time and throughput, not in an individual batch's
+  latency. The benchmark documents this choice; it is the useful metric for
+  comparing stage overheads.
 - **Custom matrix view instead of `std::mdspan`.** The type carries the exact
   validation and error reporting the project needs, has no layout-policy
   parameter yet, and keeps ownership versus views explicit. It can be replaced
@@ -548,25 +963,28 @@ The suite is also built and run with
 - **Partial output on late scale failure.** Validation that requires computing
   scales happens row by row; a failing custom policy may leave earlier rows
   written. The returned error is authoritative. Built-in policies cannot fail.
-- **Benchmark scope.** Milestone 2 measures only the generic-vs-specialized
-  kernel comparison on one machine, with per-row scaling for the specialized
-  baseline. Worker counts, sender/coroutine pipelines, p95 latency, memory and
-  allocation counts remain milestone 4, as specified by the proposal.
+- **Benchmark scope.** Milestone 2 measures the generic-vs-specialized kernel
+  comparison; milestone 3 adds the focused sequential/sender/coroutine
+  comparison (throughput, median/p95 batch latency, allocation counts) on one
+  machine with per-row scaling. The full milestone-4 matrix, peak-memory
+  measurement, dequantization and the design-trade-off report remain milestone
+  4, as specified by the proposal.
 
-## 12. Milestone plan
+## 14. Milestone plan
 
 1. **Milestone 1:** scaffold; owning storage and views; scalar E4M3FN
    quantize/dequantize with per-row scales; validation; Python reference and
    tests; ASan/UBSan and TSan build configurations. *(merged)*
-2. **Milestone 2 (this revision):** per-block scaling policy; NEON SIMD
-   backend; generic-vs-specialized performance comparison; per-block and SIMD
-   tests and reference vectors. *(this revision)*
-3. `stdexec` sender/coroutine batch interface, thread-pool execution policy,
-   cancellation and ownership tests; sequential/sender/coroutine comparison.
-4. Benchmark harness and measurements (throughput, median/p95 latency, peak
+2. **Milestone 2:** per-block scaling policy; NEON SIMD backend;
+   generic-vs-specialized performance comparison; per-block and SIMD tests and
+   reference vectors. *(merged)*
+3. **Milestone 3 (this revision):** pinned `stdexec`; sender/coroutine batch
+   interface; fixed-size thread pool; ownership, error and cancellation tests;
+   sequential/sender/coroutine comparison. *(this revision)*
+4. Full benchmark matrix and measurements (throughput, median/p95 latency, peak
    memory, allocations), design-trade-off report, fused SwiGLU stretch goal.
 
-## 13. Reproducing milestone-2 results
+## 15. Reproducing results
 
 ```sh
 # Debug build with warnings-as-errors (scalar + NEON + per-block tests)
@@ -584,11 +1002,13 @@ cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build-tsan
 ./build-tsan/tests/tilecpp_tests
 
-# Release build + generic-vs-specialized micro-benchmark
+# Release build + both benchmarks
+# (the first configure downloads the pinned stdexec archive)
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DTILECPP_WERROR=ON
 cmake --build build-release
 ./build-release/benchmarks/tilecpp_bench
+./build-release/benchmarks/tilecpp_async_bench
 
 # Optional exhaustive NEON-vs-scalar encoder check over all 2^32 float32
 cmake -S . -B build-exhaustive -G Ninja -DCMAKE_BUILD_TYPE=Release \

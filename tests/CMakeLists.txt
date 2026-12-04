@@ -1,5 +1,7 @@
 add_executable(tilecpp_tests
   main.cpp
+  test_async_batch.cpp
+  test_async_concurrency.cpp
   test_block_scale.cpp
   test_fp8.cpp
   test_matrix.cpp
