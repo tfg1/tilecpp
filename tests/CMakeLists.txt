@@ -8,6 +8,7 @@ add_executable(tilecpp_tests
   test_quantize.cpp
   test_reference.cpp
   test_simd.cpp
+  test_swiglu.cpp
 )
 target_link_libraries(tilecpp_tests PRIVATE tilecpp)
 target_compile_definitions(tilecpp_tests PRIVATE

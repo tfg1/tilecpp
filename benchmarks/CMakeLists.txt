@@ -23,3 +23,6 @@ target_link_libraries(tilecpp_streaming_bench PRIVATE tilecpp)
 
 add_executable(tilecpp_dispatch_bench dispatch_bench.cpp)
 target_link_libraries(tilecpp_dispatch_bench PRIVATE tilecpp)
+
+add_executable(tilecpp_swiglu_bench swiglu_bench.cpp)
+target_link_libraries(tilecpp_swiglu_bench PRIVATE tilecpp)
