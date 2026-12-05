@@ -8,6 +8,7 @@
 #include "tilecpp/error.hpp"
 #include "tilecpp/execution/backend.hpp"
 #include "tilecpp/execution/neon.hpp"
+#include "tilecpp/execution/scheduler.hpp"
 #include "tilecpp/execution/sequential.hpp"
 #include "tilecpp/fp8/e4m3.hpp"
 #include "tilecpp/fp8/e4m3_neon.hpp"

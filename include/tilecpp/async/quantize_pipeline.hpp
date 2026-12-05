@@ -8,12 +8,14 @@
 ///  - `run_mode::sequential` runs the work units one after another, with the
 ///    same unit boundary and the same kernels as the asynchronous modes. The
 ///    plain `quantize_rows` call remains the correctness reference.
-///  - `run_mode::sender` builds a stdexec sender pipeline per batch:
-///    `prepare` -> scheduled bulk `quantize` -> `deliver`. Batches are driven
-///    concurrently up to `execution_options::max_batches_in_flight`.
-///  - `run_mode::coroutine` runs an `stdexec::task<batch_outcome>` per batch that
-///    `co_await`s the same three stage senders, so the pipeline and coroutine
-///    paths share every stage implementation and differ only in composition.
+///  - `run_mode::sender` builds a single-schedule P2300 stdexec sender
+///    pipeline per batch:
+///    `schedule(pool) | then(prepare+quantize) | bulk(par) | let_value(deliver)`.
+///    Staying on the pool's completion scheduler avoids redundant thread-pool
+///    hops between stages. Batches are driven concurrently up to
+///    `execution_options::max_batches_in_flight`.
+///  - `run_mode::coroutine` runs an `stdexec::task<batch_outcome>` per batch
+///    that `co_await`s the same P2300 pipeline sender.
 ///
 /// Lifetime: a batch operation owns the batch storage from the moment the batch
 /// is moved into the operation until the terminal receiver completes. Work
@@ -37,8 +39,10 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -77,31 +81,32 @@ namespace detail {
 /// Shared state of one batch operation.
 ///
 /// The storage pointer keeps the batch alive until the operation's frame or
-/// sender op state is destroyed. The error slots are indexed by work unit and
-/// written by disjoint units; the first failing unit in index order is the one
-/// reported, which keeps error reporting deterministic under concurrency.
+/// sender op state is destroyed.  Instead of heap-allocating a `unit_count`
+/// vector of error slots on every batch, failures are recorded lazily under a
+/// cold mutex that is never touched on the happy path; the lowest-index
+/// failing unit always wins, keeping error reporting deterministic under
+/// concurrency.
 struct pipeline_state {
   std::shared_ptr<batch_storage> storage{};
   execution_options options{};
   std::stop_token token{};
   std::size_t unit_count = 0;
   std::atomic<bool> cancelled{false};
-  std::vector<std::optional<error>> unit_failures{};
+  std::atomic<bool> skip_work{false};
+  std::optional<error> prepare_failure{};
+  std::mutex failure_mutex{};
+  std::size_t first_failure_unit = std::numeric_limits<std::size_t>::max();
+  std::optional<error> first_failure{};
 };
 
 using state_ptr = std::shared_ptr<pipeline_state>;
-
-using stage_sender = exec::variant_sender<
-    decltype(stdexec::just(std::declval<state_ptr>())),
-    decltype(stdexec::just_error(std::declval<error>())),
-    decltype(stdexec::just_stopped())>;
 
 using delivery_sender = exec::variant_sender<
     decltype(stdexec::just(std::declval<batch_result>())),
     decltype(stdexec::just_error(std::declval<error>())),
     decltype(stdexec::just_stopped())>;
 
-/// Builds shared operation state and sizes the per-unit error slots.
+/// Builds shared operation state without allocating per-unit error vectors.
 [[nodiscard]] inline state_ptr make_pipeline_state(
     std::shared_ptr<batch_storage> storage, execution_options options,
     std::stop_token token) {
@@ -117,19 +122,22 @@ using delivery_sender = exec::variant_sender<
                                   ? state->storage->rows
                                   : state->storage->rows * state->storage->blocks;
     state->unit_count = unit_count(total, state->options.unit_size);
-    state->unit_failures.resize(state->unit_count);
   }
   return state;
 }
 
+inline void record_unit_failure(pipeline_state& state, std::size_t unit,
+                                error failure) noexcept {
+  const std::lock_guard<std::mutex> lock(state.failure_mutex);
+  if (!state.first_failure.has_value() || unit < state.first_failure_unit) {
+    state.first_failure_unit = unit;
+    state.first_failure = std::move(failure);
+  }
+}
+
 [[nodiscard]] inline std::optional<error> take_first_failure(
     pipeline_state& state) {
-  for (auto& slot : state.unit_failures) {
-    if (slot.has_value()) {
-      return std::move(slot);
-    }
-  }
-  return std::nullopt;
+  return std::move(state.first_failure);
 }
 
 inline void notify_stage(pipeline_state& state, stage value) {
@@ -147,8 +155,9 @@ inline void notify_stage(pipeline_state& state, stage value) {
 // Work units
 // ---------------------------------------------------------------------------
 
-/// Quantizes `unit_size` complete rows through the unchanged synchronous
-/// kernel, on a sub-view of the batch and its scale slice.
+/// Quantizes `unit_size` complete rows through the synchronous kernel, using a
+/// contiguous `std::layout_right` `std::mdspan`-backed view over the batch
+/// sub-slice.
 template <class Backend, class ScalePolicy>
 void run_row_unit(pipeline_state& state, std::size_t unit) {
   batch_storage& storage = *state.storage;
@@ -158,12 +167,10 @@ void run_row_unit(pipeline_state& state, std::size_t unit) {
   const std::size_t offset = first * storage.columns;
   const std::size_t elements = count * storage.columns;
 
-  const auto input = *matrix_view<const float>::create(
-      storage.input.span().subspan(offset, elements), count, storage.columns,
-      storage.columns);
-  auto output = *matrix_view<std::uint8_t>::create(
-      storage.output.span().subspan(offset, elements), count, storage.columns,
-      storage.columns);
+  const auto input = *contiguous_matrix_view<const float>::create(
+      storage.input.span().subspan(offset, elements), count, storage.columns);
+  auto output = *contiguous_matrix_view<std::uint8_t>::create(
+      storage.output.span().subspan(offset, elements), count, storage.columns);
   const auto scale_offset = first * storage.blocks;
   const std::span<float> scales(storage.scales.data() + scale_offset,
                                 count * storage.blocks);
@@ -171,8 +178,8 @@ void run_row_unit(pipeline_state& state, std::size_t unit) {
   const auto status =
       tilecpp::quantize_rows<e4m3fn, ScalePolicy, sequential_execution<Backend>>(
           input, output, scales);
-  if (!status) {
-    state.unit_failures[unit] = status.error();
+  if (!status) [[unlikely]] {
+    record_unit_failure(state, unit, status.error());
   }
 }
 
@@ -206,10 +213,13 @@ void run_block_unit(pipeline_state& state, std::size_t unit) {
 
     const float scale =
         Backend::template segment_scale<e4m3fn, ScalePolicy>(source);
-    auto valid = tilecpp::detail::validate_scale_value(scale, "quantize_batch");
-    if (!valid) {
-      state.unit_failures[unit] = std::move(valid.error());
-      return;
+    if constexpr (!guaranteed_valid_scale_policy<ScalePolicy, e4m3fn>) {
+      if (!tilecpp::detail::is_valid_scale_value(scale)) [[unlikely]] {
+        record_unit_failure(
+            state, unit,
+            tilecpp::detail::make_invalid_scale_error(scale, "quantize_batch"));
+        return;
+      }
     }
     storage.scales[index] = scale;
     Backend::template quantize_block<e4m3fn>(source, destination, scale);
@@ -236,86 +246,83 @@ void run_unit_guarded(pipeline_state& state, std::size_t unit) noexcept {
   try {
     run_work_unit<Backend, ScalePolicy>(state, unit);
   } catch (const std::exception& failure) {
-    state.unit_failures[unit] = error{
-        error_code::unsupported_input,
-        std::string("quantize_batch: work unit threw an exception: ") +
-            failure.what()};
+    record_unit_failure(
+        state, unit,
+        error{error_code::unsupported_input,
+              std::string("quantize_batch: work unit threw an exception: ") +
+                  failure.what()});
   } catch (...) {
-    state.unit_failures[unit] = error{
-        error_code::unsupported_input,
-        "quantize_batch: work unit threw a non-standard exception"};
+    record_unit_failure(
+        state, unit,
+        error{error_code::unsupported_input,
+              "quantize_batch: work unit threw a non-standard exception"});
   }
 }
 
 // ---------------------------------------------------------------------------
-// Stages
+// Single-schedule P2300 stage pipeline
 // ---------------------------------------------------------------------------
 
-/// Validates configuration and ownership, then hands the state to the next
-/// stage. Cancellation is checked before any work is scheduled.
-[[nodiscard]] inline auto prepare_stage(const auto& scheduler,
-                                        state_ptr state) {
-  return stdexec::schedule(scheduler) |
-         stdexec::let_value([state]() -> stage_sender {
-           auto valid = validate_options(state->options);
-           if (!valid) {
-             return stdexec::just_error(std::move(valid.error()));
-           }
-           if (!state->storage) {
-             return stdexec::just_error(error{
-                 error_code::unsupported_input,
-                 "quantize_batch: the batch has no storage (moved-from)"});
-           }
-           notify_stage(*state, stage::prepare);
-           if (state->token.stop_requested()) {
-             return stdexec::just_stopped();
-           }
-           return stdexec::just(state);
-         });
-}
-
-/// Runs the batch's work units with `stdexec::bulk` on the pool.
+/// Runs prepare -> parallel bulk quantize -> deliver on a single
+/// `stdexec::schedule(scheduler)` entry.
 ///
-/// `stdexec::bulk` is the join point: it completes only after every work unit
-/// has finished, so the continuation below (and the deliver stage after it)
-/// cannot run while a child unit still touches the batch storage. Cancellation
-/// is cooperative: a unit that observes the stop token skips its work, and the
-/// stage reports the distinct stopped outcome even if other units completed.
+/// Keeping `then` -> `bulk` directly attached to `schedule(scheduler)` preserves
+/// the thread pool's P2300 completion scheduler across stages, eliminating two
+/// redundant thread-pool queue round-trips per batch while preserving the exact
+/// stage ordering, join semantics, error channel and distinct stopped outcome.
 template <class Backend, class ScalePolicy>
-[[nodiscard]] auto quantize_stage(const auto& scheduler, state_ptr state) {
+[[nodiscard]] auto fused_batch_pipeline(const auto& scheduler,
+                                        state_ptr state) {
+  const std::size_t units = state->unit_count;
   return stdexec::schedule(scheduler) |
          stdexec::then([state]() {
-           notify_stage(*state, stage::quantize);
-           if (state->token.stop_requested()) {
+           auto valid = validate_options(state->options);
+           if (!valid) [[unlikely]] {
+             state->prepare_failure = std::move(valid.error());
+             state->skip_work.store(true, std::memory_order_relaxed);
+             return;
+           }
+           if (!state->storage) [[unlikely]] {
+             state->prepare_failure = error{
+                 error_code::unsupported_input,
+                 "quantize_batch: the batch has no storage (moved-from)"};
+             state->skip_work.store(true, std::memory_order_relaxed);
+             return;
+           }
+           notify_stage(*state, stage::prepare);
+           if (state->token.stop_requested()) [[unlikely]] {
              state->cancelled.store(true, std::memory_order_relaxed);
+             state->skip_work.store(true, std::memory_order_relaxed);
+             return;
+           }
+           notify_stage(*state, stage::quantize);
+           if (state->token.stop_requested()) [[unlikely]] {
+             state->cancelled.store(true, std::memory_order_relaxed);
+             state->skip_work.store(true, std::memory_order_relaxed);
            }
          }) |
-         stdexec::bulk(stdexec::par, state->unit_count, [state](std::size_t unit) {
-           if (state->token.stop_requested()) {
+         stdexec::bulk(stdexec::par, units, [state](std::size_t unit) {
+           if (state->skip_work.load(std::memory_order_relaxed)) [[unlikely]] {
+             return;
+           }
+           if (state->token.stop_requested()) [[unlikely]] {
              state->cancelled.store(true, std::memory_order_relaxed);
              return;
            }
            run_unit_guarded<Backend, ScalePolicy>(*state, unit);
          }) |
-         stdexec::let_value([state]() -> stage_sender {
-           if (cancellation_observed(*state)) {
+         stdexec::let_value([state]() -> delivery_sender {
+           if (state->prepare_failure.has_value()) [[unlikely]] {
+             return stdexec::just_error(std::move(*state->prepare_failure));
+           }
+           if (cancellation_observed(*state)) [[unlikely]] {
              return stdexec::just_stopped();
            }
-           if (auto failure = take_first_failure(*state)) {
+           if (auto failure = take_first_failure(*state)) [[unlikely]] {
              return stdexec::just_error(std::move(*failure));
            }
-           return stdexec::just(state);
-         });
-}
-
-/// Produces the immutable result. Cancellation observed before this point
-/// withholds the result: a cancelled batch is never delivered as successful.
-[[nodiscard]] inline auto deliver_stage(const auto& scheduler,
-                                        state_ptr state) {
-  return stdexec::schedule(scheduler) |
-         stdexec::let_value([state]() -> delivery_sender {
            notify_stage(*state, stage::deliver);
-           if (cancellation_observed(*state)) {
+           if (cancellation_observed(*state)) [[unlikely]] {
              return stdexec::just_stopped();
            }
            return stdexec::just(batch_access::make_result(state->storage));
@@ -394,19 +401,13 @@ template <class ScalePolicy = per_row_scale<e4m3fn>,
                                          std::stop_token token = {}) {
   auto state = detail::make_pipeline_state(
       detail::batch_access::take(std::move(input)), std::move(options), token);
-  return detail::prepare_stage(scheduler, state) |
-         stdexec::let_value([scheduler, state](detail::state_ptr current) {
-           return detail::quantize_stage<Backend, ScalePolicy>(
-               scheduler, std::move(current));
-         }) |
-         stdexec::let_value([scheduler](detail::state_ptr current) {
-           return detail::deliver_stage(scheduler, std::move(current));
-         });
+  return detail::fused_batch_pipeline<Backend, ScalePolicy>(scheduler,
+                                                          std::move(state));
 }
 
-/// Coroutine composition of the same three stages.
+/// Coroutine composition of the same P2300 pipeline.
 ///
-/// Errors from the stage senders are caught and returned as a failed
+/// Errors from the pipeline sender are caught and returned as a failed
 /// `batch_outcome`; cancellation propagates as the task's stopped completion.
 /// The coroutine frame keeps the batch storage alive until it completes.
 template <class ScalePolicy = per_row_scale<e4m3fn>,
@@ -418,10 +419,9 @@ template <class ScalePolicy = per_row_scale<e4m3fn>,
   auto state = detail::make_pipeline_state(
       detail::batch_access::take(std::move(input)), std::move(options), token);
   try {
-    co_await detail::prepare_stage(scheduler, state);
-    co_await detail::quantize_stage<Backend, ScalePolicy>(scheduler, state);
     co_return batch_outcome::delivered(
-        co_await detail::deliver_stage(scheduler, state));
+        co_await detail::fused_batch_pipeline<Backend, ScalePolicy>(
+            scheduler, std::move(state)));
   } catch (const error& failure) {
     co_return batch_outcome::failed(failure);
   }
@@ -433,6 +433,58 @@ struct completion_slot {
   std::optional<batch_outcome> outcome{};
   std::chrono::steady_clock::time_point started{};
   std::chrono::steady_clock::time_point finished{};
+};
+
+/// Contiguous RAII storage for non-movable P2300 operation states.
+///
+/// Replaces `N` separate `new operation_type(...)` heap allocations with a
+/// single aligned allocation while keeping every operation state pinned at a
+/// fixed address for its entire lifetime.
+template <class Operation>
+class pinned_operation_array {
+ public:
+  explicit pinned_operation_array(std::size_t capacity)
+      : capacity_(capacity),
+        raw_(capacity == 0
+                 ? nullptr
+                 : static_cast<std::byte*>(::operator new[](
+                       capacity * sizeof(Operation),
+                       std::align_val_t{alignof(Operation)}))) {}
+
+  pinned_operation_array(const pinned_operation_array&) = delete;
+  pinned_operation_array& operator=(const pinned_operation_array&) = delete;
+  pinned_operation_array(pinned_operation_array&&) = delete;
+  pinned_operation_array& operator=(pinned_operation_array&&) = delete;
+
+  ~pinned_operation_array() {
+    for (std::size_t index = constructed_; index > 0; --index) {
+      slot_ptr(index - 1)->~Operation();
+    }
+    if (raw_ != nullptr) {
+      ::operator delete[](raw_, std::align_val_t{alignof(Operation)});
+    }
+  }
+
+  template <class Factory>
+  void emplace_next(Factory&& factory) {
+    ::new (static_cast<void*>(slot_ptr(constructed_)))
+        Operation(std::forward<Factory>(factory)());
+    ++constructed_;
+  }
+
+  [[nodiscard]] Operation& operator[](std::size_t index) noexcept {
+    return *slot_ptr(index);
+  }
+
+ private:
+  [[nodiscard]] Operation* slot_ptr(std::size_t index) noexcept {
+    return std::launder(
+        reinterpret_cast<Operation*>(raw_ + index * sizeof(Operation)));
+  }
+
+  std::size_t capacity_ = 0;
+  std::size_t constructed_ = 0;
+  std::byte* raw_ = nullptr;
 };
 
 /// Terminal receiver for the batch runner.
@@ -519,11 +571,9 @@ struct driver_receiver {
 /// Drives a fixed set of batch senders with a window of at most `limit`
 /// operations in flight.
 ///
-/// All operation states are constructed up front (stdexec operation states are
-/// not movable) but only `limit` of them are started at a time; each completion
-/// admits the next batch. This makes the in-flight limit exact and lets the
-/// caller compare "one batch at a time" against a deeper pipeline using the
-/// same senders.
+/// All operation states are emplaced into one contiguous pinned array up front
+/// (stdexec operation states are non-movable), and only `limit` of them are
+/// started at a time; each completion admits the next batch.
 template <class MakeSender>
 [[nodiscard]] batch_run_report run_windowed_batches(
     std::size_t count, std::size_t limit, thread_pool::scheduler_type scheduler,
@@ -548,15 +598,14 @@ template <class MakeSender>
   std::condition_variable condition;
   std::size_t completed = 0;
 
-  std::vector<std::unique_ptr<operation_type>> operations;
-  operations.reserve(count);
+  pinned_operation_array<operation_type> operations(count);
   for (std::size_t index = 0; index < count; ++index) {
-    auto sender = make(index);
-    operations.push_back(std::unique_ptr<operation_type>(
-        new operation_type(stdexec::connect(
-            std::move(sender), driver_receiver{&slots[index], &mutex,
-                                               &condition, &completed,
-                                               scheduler}))));
+    operations.emplace_next([&]() {
+      return stdexec::connect(
+          make(index),
+          driver_receiver{&slots[index], &mutex, &condition, &completed,
+                          scheduler});
+    });
   }
 
   const auto run_start = std::chrono::steady_clock::now();
@@ -567,7 +616,7 @@ template <class MakeSender>
   while (accounted < count) {
     while (next < count && active < limit) {
       slots[next].started = std::chrono::steady_clock::now();
-      stdexec::start(*operations[next]);
+      stdexec::start(operations[next]);
       ++next;
       ++active;
       report.peak_in_flight = std::max(report.peak_in_flight, active);
