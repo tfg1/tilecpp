@@ -65,6 +65,16 @@ concept guaranteed_valid_scale_policy =
     requires { typename std::bool_constant<Policy::guarantees_valid_scale>; } &&
     Policy::guarantees_valid_scale;
 
+/// Refined concept for block scaling policies with a compile-time block extent
+/// (`per_block_scale<N, Extent>`).  Paired with `std::mdspan` + `layout_right`,
+/// this lets kernels flatten contiguous matrices into fixed-extent
+/// `std::span<T, Extent>` tiles with zero tail-branch overhead.
+template <class Policy>
+concept static_block_scale_policy =
+    requires {
+      { Policy::extent } -> std::convertible_to<std::size_t>;
+    } && (Policy::extent > 0);
+
 namespace detail {
 
 /// Largest finite magnitude in `values`.

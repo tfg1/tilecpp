@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <type_traits>
 
 #include "tilecpp/fp8/e4m3.hpp"
 
@@ -149,6 +150,23 @@ inline void store_codes(std::uint8_t* destination, uint32x4_t low,
   vst1_u8(destination, vmovn_u16(packed));
 }
 
+inline void quantize_8(const float* source, std::uint8_t* destination,
+                       float64x2_t scale_f64) noexcept {
+  store_codes(destination,
+              encode_4(normalize_4(vld1q_f32(source), scale_f64)),
+              encode_4(normalize_4(vld1q_f32(source + 4), scale_f64)));
+}
+
+inline void dequantize_8(const std::uint8_t* source, float* destination,
+                         float32x4_t scale_f32) noexcept {
+  const uint8x8_t codes = vld1_u8(source);
+  const uint16x8_t widened = vmovl_u8(codes);
+  const uint32x4_t low = vmovl_u16(vget_low_u16(widened));
+  const uint32x4_t high = vmovl_u16(vget_high_u16(widened));
+  vst1q_f32(destination, vmulq_f32(decode_4(low), scale_f32));
+  vst1q_f32(destination + 4, vmulq_f32(decode_4(high), scale_f32));
+}
+
 }  // namespace
 
 /// Raw E4M3FN encoding (no scaling): bit-identical to repeated
@@ -184,64 +202,94 @@ inline void decode_e4m3_block(std::span<const std::uint8_t> source,
 }
 
 /// Quantizes one segment: `encode(float32(float64(value) / float64(scale)))`.
-inline void quantize_e4m3_block(std::span<const float> source,
-                                std::span<std::uint8_t> destination,
-                                float scale) noexcept {
+///
+/// When called with a compile-time fixed-extent `std::span` (e.g. from the
+/// `std::mdspan` `layout_right` fast path), `if constexpr` eliminates remainder
+/// and scalar tail loops whenever `Extent` is a multiple of 32 or 8.
+template <std::size_t Extent = std::dynamic_extent>
+inline void quantize_e4m3_block(
+    std::type_identity_t<std::span<const float, Extent>> source,
+    std::type_identity_t<std::span<std::uint8_t, Extent>> destination,
+    float scale) noexcept {
   const float64x2_t scale_f64 = vdupq_n_f64(static_cast<double>(scale));
+  const float* const src = source.data();
+  std::uint8_t* const dst = destination.data();
+  const std::size_t count = source.size();
   std::size_t index = 0;
-  for (; index + 8 <= source.size(); index += 8) {
-    store_codes(
-        destination.data() + index,
-        encode_4(normalize_4(vld1q_f32(source.data() + index), scale_f64)),
-        encode_4(
-            normalize_4(vld1q_f32(source.data() + index + 4), scale_f64)));
+
+  if constexpr (Extent == std::dynamic_extent || Extent >= 32) {
+    for (; index + 32 <= count; index += 32) {
+      quantize_8(src + index, dst + index, scale_f64);
+      quantize_8(src + index + 8, dst + index + 8, scale_f64);
+      quantize_8(src + index + 16, dst + index + 16, scale_f64);
+      quantize_8(src + index + 24, dst + index + 24, scale_f64);
+    }
   }
-  for (; index < source.size(); ++index) {
-    const float normalized = static_cast<float>(
-        static_cast<double>(source[index]) / static_cast<double>(scale));
-    destination[index] = e4m3fn::encode(normalized);
+  if constexpr (Extent == std::dynamic_extent || (Extent % 32) != 0) {
+    for (; index + 8 <= count; index += 8) {
+      quantize_8(src + index, dst + index, scale_f64);
+    }
+  }
+  if constexpr (Extent == std::dynamic_extent || (Extent % 8) != 0) {
+    for (; index < count; ++index) {
+      const float normalized = static_cast<float>(
+          static_cast<double>(src[index]) / static_cast<double>(scale));
+      dst[index] = e4m3fn::encode(normalized);
+    }
   }
 }
 
 /// Dequantizes one segment: `float32(float64(decode(byte)) * float64(scale))`.
-inline void dequantize_e4m3_block(std::span<const std::uint8_t> source,
-                                  std::span<float> destination,
-                                  float scale) noexcept {
+template <std::size_t Extent = std::dynamic_extent>
+inline void dequantize_e4m3_block(
+    std::type_identity_t<std::span<const std::uint8_t, Extent>> source,
+    std::type_identity_t<std::span<float, Extent>> destination,
+    float scale) noexcept {
   const float32x4_t scale_f32 = vdupq_n_f32(scale);
+  const std::uint8_t* const src = source.data();
+  float* const dst = destination.data();
+  const std::size_t count = source.size();
   std::size_t index = 0;
-  for (; index + 8 <= source.size(); index += 8) {
-    const uint8x8_t codes = vld1_u8(source.data() + index);
-    const uint16x8_t widened = vmovl_u8(codes);
-    const uint32x4_t low = vmovl_u16(vget_low_u16(widened));
-    const uint32x4_t high = vmovl_u16(vget_high_u16(widened));
-    vst1q_f32(destination.data() + index,
-              vmulq_f32(decode_4(low), scale_f32));
-    vst1q_f32(destination.data() + index + 4,
-              vmulq_f32(decode_4(high), scale_f32));
+
+  if constexpr (Extent == std::dynamic_extent || Extent >= 32) {
+    for (; index + 32 <= count; index += 32) {
+      dequantize_8(src + index, dst + index, scale_f32);
+      dequantize_8(src + index + 8, dst + index + 8, scale_f32);
+      dequantize_8(src + index + 16, dst + index + 16, scale_f32);
+      dequantize_8(src + index + 24, dst + index + 24, scale_f32);
+    }
   }
-  for (; index < source.size(); ++index) {
-    const float decoded = e4m3fn::decode(source[index]);
-    destination[index] = static_cast<float>(
-        static_cast<double>(decoded) * static_cast<double>(scale));
+  if constexpr (Extent == std::dynamic_extent || (Extent % 32) != 0) {
+    for (; index + 8 <= count; index += 8) {
+      dequantize_8(src + index, dst + index, scale_f32);
+    }
+  }
+  if constexpr (Extent == std::dynamic_extent || (Extent % 8) != 0) {
+    for (; index < count; ++index) {
+      const float decoded = e4m3fn::decode(src[index]);
+      dst[index] = static_cast<float>(
+          static_cast<double>(decoded) * static_cast<double>(scale));
+    }
   }
 }
 
 /// Largest finite magnitude in `values`; identical to
 /// `detail::max_abs_finite`.  NaN and infinities are ignored.
+template <std::size_t Extent = std::dynamic_extent>
 [[nodiscard]] inline float max_abs_finite(
-    std::span<const float> values) noexcept {
+    std::type_identity_t<std::span<const float, Extent>> values) noexcept {
   const float32x4_t largest =
       vdupq_n_f32(std::numeric_limits<float>::max());
   const float32x4_t zero = vdupq_n_f32(0.0F);
   float32x4_t maxima0 = zero;
   float32x4_t maxima1 = zero;
 
+  const float* const ptr = values.data();
+  const std::size_t count = values.size();
   std::size_t index = 0;
-  for (; index + 8 <= values.size(); index += 8) {
-    const float32x4_t magnitudes0 =
-        vabsq_f32(vld1q_f32(values.data() + index));
-    const float32x4_t magnitudes1 =
-        vabsq_f32(vld1q_f32(values.data() + index + 4));
+  for (; index + 8 <= count; index += 8) {
+    const float32x4_t magnitudes0 = vabsq_f32(vld1q_f32(ptr + index));
+    const float32x4_t magnitudes1 = vabsq_f32(vld1q_f32(ptr + index + 4));
     // Keeping only values <= FLT_MAX drops NaN and infinities.
     maxima0 = vmaxq_f32(maxima0,
                         vbslq_f32(vcleq_f32(magnitudes0, largest),
@@ -250,14 +298,19 @@ inline void dequantize_e4m3_block(std::span<const std::uint8_t> source,
                         vbslq_f32(vcleq_f32(magnitudes1, largest),
                                   magnitudes1, zero));
   }
-  float tail_max = 0.0F;
-  for (; index < values.size(); ++index) {
-    const float magnitude = std::fabs(values[index]);
-    if (std::isfinite(magnitude) && magnitude > tail_max) {
-      tail_max = magnitude;
+  const float vec_max = vmaxvq_f32(vmaxq_f32(maxima0, maxima1));
+  if constexpr (Extent != std::dynamic_extent && (Extent % 8) == 0) {
+    return vec_max;
+  } else {
+    float tail_max = 0.0F;
+    for (; index < count; ++index) {
+      const float magnitude = std::fabs(ptr[index]);
+      if (std::isfinite(magnitude) && magnitude > tail_max) {
+        tail_max = magnitude;
+      }
     }
+    return std::fmax(vec_max, tail_max);
   }
-  return std::fmax(vmaxvq_f32(vmaxq_f32(maxima0, maxima1)), tail_max);
 }
 
 }  // namespace tilecpp::detail::neon

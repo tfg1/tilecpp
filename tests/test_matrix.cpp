@@ -145,4 +145,45 @@ TILECPP_TEST(matrix_view_rejects_invalid_layouts) {
       error_code::invalid_dimensions);
 }
 
+TILECPP_TEST(matrix_view_mdspan_and_layout_right) {
+  static_assert(tilecpp::contiguous_matrix_view<float>::is_always_exhaustive());
+  static_assert(!tilecpp::matrix_view<float>::is_always_exhaustive());
+  static_assert(sizeof(tilecpp::contiguous_matrix_view<float>) <
+                sizeof(tilecpp::matrix_view<float>));
+
+  owning_buffer<float> storage(6);
+  for (std::size_t i = 0; i < storage.size(); ++i) {
+    storage[i] = static_cast<float>(i + 1);
+  }
+  const auto contig =
+      CHECKED(tilecpp::contiguous_matrix_view<float>::create(storage.span(), 2,
+                                                             3))
+          .value();
+  CHECK((contig[0, 2] == 3.0F));
+  CHECK((contig[1, 1] == 5.0F));
+  CHECK(contig.flat_span().size() == 6U);
+  CHECK(contig.as_mdspan().extent(0) == 2U);
+  CHECK(contig.as_mdspan().extent(1) == 3U);
+
+  // Reject padded stride on contiguous layout_right view.
+  CHECK_ERROR(
+      (tilecpp::contiguous_matrix_view<float>::create(storage.span(), 2, 2, 3)),
+      error_code::invalid_stride);
+
+  // Implicit widening from layout_right -> layout_stride and mutable -> const.
+  const tilecpp::matrix_view<const float> widened = contig;
+  CHECK(widened.rows() == 2U);
+  CHECK(widened.columns() == 3U);
+  CHECK(widened.stride() == 3U);
+  CHECK((widened[1, 2] == 6.0F));
+
+  // Round-trip from raw C++23 std::mdspan.
+  std::mdspan<const float, std::dextents<std::size_t, 2>, std::layout_right>
+      raw(storage.data(), 2, 3);
+  const auto wrapped =
+      CHECKED(tilecpp::contiguous_matrix_view<const float>::from_mdspan(raw))
+          .value();
+  CHECK((wrapped[0, 1] == 2.0F));
+}
+
 }  // namespace

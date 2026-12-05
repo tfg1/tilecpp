@@ -141,13 +141,13 @@ void fill_input(owning_buffer<float>& buffer, std::uint64_t seed) {
 }
 
 template <class T>
-[[nodiscard]] tilecpp::matrix_view<T> make_view(std::span<T> storage,
-                                                std::size_t rows,
-                                                std::size_t columns) {
+[[nodiscard]] tilecpp::contiguous_matrix_view<T> make_view(std::span<T> storage,
+                                                           std::size_t rows,
+                                                           std::size_t columns) {
   const auto view =
-      tilecpp::matrix_view<T>::create(storage, rows, columns, columns);
+      tilecpp::contiguous_matrix_view<T>::create(storage, rows, columns);
   if (!view) {
-    fail("matrix_view::create failed");
+    fail("contiguous_matrix_view::create failed");
   }
   return *view;
 }
@@ -239,8 +239,9 @@ void print_measurement(const char* operation, const Shape& shape,
 
 template <class ScalePolicy, class ExecutionPolicy>
 [[nodiscard]] auto quantize_operation(
-    tilecpp::matrix_view<const float> input,
-    tilecpp::matrix_view<std::uint8_t> output, std::span<float> scales) {
+    tilecpp::contiguous_matrix_view<const float> input,
+    tilecpp::contiguous_matrix_view<std::uint8_t> output,
+    std::span<float> scales) {
   return [input, output, scales]() {
     const auto result =
         tilecpp::quantize_rows<e4m3fn, ScalePolicy, ExecutionPolicy>(
@@ -253,8 +254,9 @@ template <class ScalePolicy, class ExecutionPolicy>
 
 template <class ScalePolicy, class ExecutionPolicy>
 [[nodiscard]] auto dequantize_operation(
-    tilecpp::matrix_view<const std::uint8_t> input,
-    std::span<const float> scales, tilecpp::matrix_view<float> output) {
+    tilecpp::contiguous_matrix_view<const std::uint8_t> input,
+    std::span<const float> scales,
+    tilecpp::contiguous_matrix_view<float> output) {
   return [input, scales, output]() {
     const auto result =
         tilecpp::dequantize_rows<e4m3fn, ScalePolicy, ExecutionPolicy>(

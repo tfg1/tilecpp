@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace tilecpp {
 
@@ -57,16 +58,19 @@ struct scalar_backend {
   static constexpr std::string_view name = "scalar";
 
   /// Delegates to the scale policy: no vectorization, exact reference rule.
-  template <class NumericalPolicy, class ScalePolicy>
+  template <class NumericalPolicy, class ScalePolicy,
+            std::size_t Extent = std::dynamic_extent>
   [[nodiscard]] static float segment_scale(
-      std::span<const float> values) {
+      std::type_identity_t<std::span<const float, Extent>> values) {
     return ScalePolicy::compute(values);
   }
 
-  template <class NumericalPolicy>
+  template <class NumericalPolicy, std::size_t Extent = std::dynamic_extent>
   static void quantize_block(
-      std::span<const float> source,
-      std::span<typename NumericalPolicy::storage_type> destination,
+      std::type_identity_t<std::span<const float, Extent>> source,
+      std::type_identity_t<
+          std::span<typename NumericalPolicy::storage_type, Extent>>
+          destination,
       float scale) {
     for (std::size_t index = 0; index < source.size(); ++index) {
       // Double division mirrors the Python reference; the cast to float makes
@@ -77,10 +81,12 @@ struct scalar_backend {
     }
   }
 
-  template <class NumericalPolicy>
+  template <class NumericalPolicy, std::size_t Extent = std::dynamic_extent>
   static void dequantize_block(
-      std::span<const typename NumericalPolicy::storage_type> source,
-      std::span<float> destination, float scale) {
+      std::type_identity_t<
+          std::span<const typename NumericalPolicy::storage_type, Extent>>
+          source,
+      std::type_identity_t<std::span<float, Extent>> destination, float scale) {
     for (std::size_t index = 0; index < source.size(); ++index) {
       const float decoded = NumericalPolicy::decode(source[index]);
       destination[index] = static_cast<float>(

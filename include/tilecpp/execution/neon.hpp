@@ -20,6 +20,7 @@
 #include <concepts>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 #include "tilecpp/execution/backend.hpp"
 #include "tilecpp/fp8/e4m3.hpp"
@@ -38,38 +39,43 @@ namespace tilecpp {
 struct neon_backend {
   static constexpr std::string_view name = "neon";
 
-  template <class NumericalPolicy, class ScalePolicy>
+  template <class NumericalPolicy, class ScalePolicy,
+            std::size_t Extent = std::dynamic_extent>
   [[nodiscard]] static float segment_scale(
-      std::span<const float> values) {
+      std::type_identity_t<std::span<const float, Extent>> values) {
     if constexpr (max_abs_scale_policy<ScalePolicy>) {
       return detail::scale_from_max_abs<NumericalPolicy>(
-          detail::neon::max_abs_finite(values));
+          detail::neon::max_abs_finite<Extent>(values));
     } else {
       return ScalePolicy::compute(values);
     }
   }
 
-  template <class NumericalPolicy>
+  template <class NumericalPolicy, std::size_t Extent = std::dynamic_extent>
   static void quantize_block(
-      std::span<const float> source,
-      std::span<typename NumericalPolicy::storage_type> destination,
+      std::type_identity_t<std::span<const float, Extent>> source,
+      std::type_identity_t<
+          std::span<typename NumericalPolicy::storage_type, Extent>>
+          destination,
       float scale) {
     if constexpr (std::same_as<NumericalPolicy, e4m3fn>) {
-      detail::neon::quantize_e4m3_block(source, destination, scale);
+      detail::neon::quantize_e4m3_block<Extent>(source, destination, scale);
     } else {
-      scalar_backend::template quantize_block<NumericalPolicy>(
+      scalar_backend::template quantize_block<NumericalPolicy, Extent>(
           source, destination, scale);
     }
   }
 
-  template <class NumericalPolicy>
+  template <class NumericalPolicy, std::size_t Extent = std::dynamic_extent>
   static void dequantize_block(
-      std::span<const typename NumericalPolicy::storage_type> source,
-      std::span<float> destination, float scale) {
+      std::type_identity_t<
+          std::span<const typename NumericalPolicy::storage_type, Extent>>
+          source,
+      std::type_identity_t<std::span<float, Extent>> destination, float scale) {
     if constexpr (std::same_as<NumericalPolicy, e4m3fn>) {
-      detail::neon::dequantize_e4m3_block(source, destination, scale);
+      detail::neon::dequantize_e4m3_block<Extent>(source, destination, scale);
     } else {
-      scalar_backend::template dequantize_block<NumericalPolicy>(
+      scalar_backend::template dequantize_block<NumericalPolicy, Extent>(
           source, destination, scale);
     }
   }
