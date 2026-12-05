@@ -20,3 +20,6 @@ add_custom_target(tilecpp_async_bench_run
 
 add_executable(tilecpp_streaming_bench streaming_bench.cpp)
 target_link_libraries(tilecpp_streaming_bench PRIVATE tilecpp)
+
+add_executable(tilecpp_dispatch_bench dispatch_bench.cpp)
+target_link_libraries(tilecpp_dispatch_bench PRIVATE tilecpp)
