@@ -1,27 +1,34 @@
 # TileCpp
 
-TileCpp is a C++23 library for generic FP8 quantization. It separates the
-numerical format, the memory layout, the scaling policy and the execution
-policy behind small concepts, so the same kernels can be reused sequentially, in
-parallel, or from a sender/coroutine batch interface.
+TileCpp is a C++23 library for generic FP8 quantization (`e4m3fn` and `e5m2`)
+and fused SwiGLU + FP8 quantization (`Shazeer 2020`). It separates the
+numerical format, the memory layout (`std::mdspan`), the scaling policy and the
+execution policy behind C++23 concepts, so the same kernels run sequentially,
+with hybrid `consteval` LUT + NEON SIMD, in parallel via C++26 P2300
+`stdexec::scheduler`, or in bounded-memory C++23 coroutine streaming pipelines
+backed by `std::pmr`.
 
-**Final milestone (milestone 4):** the complete measurement matrix, the
-presentation-ready [design and measurement report](docs/report.md) and a
-deterministic [execution/cancellation demonstration](examples/tilecpp_demo.cpp)
-are included. The milestone-4 benchmark covers the generic-versus-specialized
-SIMD kernel matrix for per-row and per-block scaling (median and p95 per-element
-cost, throughput, the proposal's 1.10x target checked and explained) and the
-full execution matrix for sequential, sender pipeline and coroutine task
-execution (throughput, median/p95 batch latency, tracked peak memory and
-allocation counts over matrix size, work-unit size, worker count 1–8 and
-batches in flight 1–8). The report also consolidates the numerical-accuracy
-evidence and discusses the design trade-offs, limitations and future work.
-
-The earlier milestones delivered the scalar E4M3FN core with per-row scales
-(milestone 1), the per-block scaling policy plus a bit-exact NEON backend
-(milestone 2), and the stdexec/coroutine batch layer with a thread pool,
-cancellation and ownership tests (milestone 3). The scalar backend remains the
-correctness reference, and other architectures fall back to it.
+**Key highlights (branch `tfg` — see [docs/report.md §10](docs/report.md#10-modern-c-optimization-progression--extensions-branch-tfg)):**
+- **24/24 kernel targets passed (`≤1.10x`):** Generic SIMD matches or beats our
+  untouched hand-specialized NEON baseline on every case (`0.975–1.002x`
+  quantize; **`0.570–0.675x` / 20.4–23.9 GB/s** dequantize via hybrid
+  `consteval` 1 KiB LUT + NEON `vmulq_f32`).
+- **185x fewer per-batch async allocations** (`516.8 → 2.8`), **13.4x fewer
+  total** (`8.25M → 617K`), `+25.8%` small-batch throughput, and `-23.2%` p95
+  latency via single-schedule P2300 pipeline fusion and pinned op-states.
+- **16.0x less peak streaming RAM (`160 → 10 MiB`) & 2.42x higher throughput
+  (`8.19 → 19.85 GB/s`)** via lazy C++20/23 coroutine `generator<T>` +
+  `tilecpp::tensor_pool_resource` (`std::pmr::memory_resource`) + `for_overwrite`.
+- **Second FP8 format (`e5m2`) & polymorphism benchmark:** zero kernel edits;
+  hoisted `std::variant` + `std::visit` runs at `1.00–1.02x` of static concepts
+  versus `1.16–1.17x` (per-block `virtual` on LUTs) and `5.45x` (per-element
+  `virtual` on NEON).
+- **Fused SwiGLU + FP8 quantization extension:** `tilecpp::fused_swiglu_quantize_rows`
+  eliminates `8–16 MiB` of intermediate FP32 DRAM (`0 B`), runs up to **22.58
+  GB/s** (`1.31x` faster than unfused), and reuses all 4 policy axes.
+- **Verification:** **85** unit tests, **31** deterministic demo checks, **5**
+  automated CTest negative compile-failure tests, exhaustive `2^32` float32
+  verification, clean under `-DTILECPP_WERROR=ON`, ASan+UBSan, and TSan.
 
 ## Requirements
 

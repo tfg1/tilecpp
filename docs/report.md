@@ -799,13 +799,21 @@ cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build-tsan && ./build-tsan/tests/tilecpp_tests
 
 # Measurement matrix (Release; takes a few minutes)
+./benchmarks/run_all.sh build-release
+# Or run individual benchmarks:
 ./build-release/benchmarks/tilecpp_bench
 ./build-release/benchmarks/tilecpp_async_bench
+./build-release/benchmarks/tilecpp_streaming_bench
+./build-release/benchmarks/tilecpp_dispatch_bench
+./build-release/benchmarks/tilecpp_swiglu_bench
+
+# Run all 85 unit tests, demo, and 5 automated negative compile-failure tests
+ctest --test-dir build-release --output-on-failure
 
 # Optional exhaustive NEON-vs-scalar encoder check over all 2^32 patterns
-cmake -S . -B build-exhaustive -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build-exhaustive -DCMAKE_BUILD_TYPE=Release \
       -DTILECPP_SIMD_EXHAUSTIVE=ON
-cmake --build build-exhaustive
+cmake --build build-exhaustive -j
 ./build-exhaustive/tests/tilecpp_tests
 
 # Regenerate the committed reference vectors (byte-identical)
@@ -815,3 +823,38 @@ python3 tools/generate_test_vectors.py
 The first configure downloads the pinned stdexec archive; after that it is
 cached in the build directory, and an offline build can use
 `-DFETCHCONTENT_SOURCE_DIR_STDEXEC=/path/to/stdexec-fc5937a`.
+
+---
+
+## 10. Modern C++ Optimization Progression & Extensions (Branch `tfg`)
+
+Starting from the Milestone 4 baseline above (re-measured on Apple M2, 4P+4E,
+Apple Clang 16.0.0, Release, `-DTILECPP_WERROR=ON`), we landed a sequence of
+isolated commits showing how modern C++20/23/26 features resolve every
+limitation identified in §5–§7 and deliver the proposal's optional Fused SwiGLU
+extension. Every commit was verified clean under Release, ASan+UBSan, and TSan,
+while `benchmarks/specialized_neon.hpp` remained untouched as a fixed `1.00x`
+yardstick.
+
+### 10.1 Commit-by-Commit Cumulative Scorecard (Apple M2)
+
+| Commit | Modern C++ Feature | Target / Metric | Baseline → After |
+|---|---|---|---|
+| `b307e56` | Build portability | Apple Clang 16 `<stop_token>` & `-Werror` | Build FAIL → 100% Pass |
+| `2080305` | **C++23 Concepts** (`sequential_execution_policy`, `guaranteed_valid_scale_policy`) | Kernel `≤1.10x` / Async heap allocs | `7/24 MISS` → **`24/24 PASS`**; `8.25M` → `1.01M` (**8.2x fewer**) |
+| `515d1c3` | **C++23 `std::mdspan`** (`layout_right` + flat `std::span<T, kExtent>`) | `per-block-32` Generic / Specialized | `1.001–1.067x` → **`0.976–0.998x`** (beats specialized!) |
+| `d530665` | **C++26 P2300 Executors** (1-hop fused pipeline, pinned op array, `scheduler_execution`) | Allocs / `128x256` GB/s & p95 / `coro/send` | `516.8 → 2.8` (**185x**); `+25.8%` GB/s; `-23.2%` p95; `0.869 → 0.931x` |
+| `c7ed1b4` | **C++20 `consteval` LUT & `constexpr std::bit_cast`** (1 KiB `.rodata` table) | Scalar dequantize / quantize (`2^32` verified) | `2.851 → 0.286 ns` (**10.0x faster**, beats NEON `0.370 ns`!) |
+| `7437533` | **C++20/23 Coroutine `generator<T>`** + reusable K-slot streaming runner | `16x 512x4096` peak RAM / throughput | `160.1 → 10.0 MiB` (**16.0x less RAM**); `8.31 → 12.79 GB/s` (**+54%**) |
+| `9777e52` | **OCP `e5m2` + 4-Way Polymorphism Benchmark** (Concepts vs `std::variant` vs `virtual`) | Extensibility & dispatch overhead | `0` kernel edits; `variant` **1.00–1.02x** vs `virtual` **1.17x (blk) / 5.45x (el)** |
+| `4bcdbc7` | **Hybrid `consteval` LUT + NEON `vmulq_f32`** (`lookup_decodable_policy` concept) | Generic SIMD dequantize vs specialized NEON | **`0.210–0.251 ns` (`20.4–23.9 GB/s`) = `0.570–0.675x`** (**1.48–1.75x faster than specialized NEON!**) |
+| `ce7947a` | **C++20 `for_overwrite` + `std::pmr` `tensor_pool_resource`** | `16x 512x4096` streaming (`flight=4`) | `8.19` (eager) → `13.13` (stream) → **`19.85 GB/s` (`2.42x` faster!)** |
+| `c79161f` | **Fused SwiGLU + FP8 Quantization Extension** (`Shazeer 2020`, 8-wide NEON + P2300) | Unfused vs Fused (`512x4096` / `1024x4096`) | **`0.836 ms` (`22.58 GB/s`, `1.31x` faster)**, **`8–16 MiB → 0 MiB`** temp FP32 RAM |
+| `2bf199e` | **Automated CTest Compile-Failure Suite** (`WILL_FAIL TRUE`) | Static concept rejection checks | **5/5 negative compile-fail targets** verified automatically by `ctest` |
+
+### 10.2 Key Architectural Takeaways
+
+1. **Hybrid `consteval` LUT + NEON beats hand-written SIMD bit-manipulation (`0.570x–0.675x`):** Moving the 256-entry FP8 decode table to compile time (`consteval`) and combining 1 KiB L1d lookups with 4-wide NEON `vmulq_f32` + `vst1q_f32` stores accelerated generic dequantization to **20.4–23.9 GB/s** for *both* `e4m3fn` and `e5m2` via a single `lookup_decodable_policy` concept — outrunning our untouched hand-specialized NEON baseline by **1.48x–1.75x**.
+2. **Custom `std::pmr::memory_resource` unlocks multi-megabyte tensor pooling (`2.42x` faster streaming):** Standard `std::pmr::synchronized_pool_resource` caps pooled blocks near ~1 MiB, causing 8 MiB FP32 / 2 MiB FP8 tensors to hit OS `mmap`/`munmap` page faults every batch. Programming `owning_buffer<T>` against `std::pmr::memory_resource*` allowed dropping in a 50-line `tilecpp::tensor_pool_resource` with zero API changes, lifting `16x 512x4096` (`flight=4`) throughput from `8.19` → **`19.85 GB/s`** while keeping memory bounded to `O(K)`.
+3. **Runtime polymorphism without an inner-loop tax (`std::variant` vs `virtual`):** Adding `tilecpp::e5m2` required zero kernel modifications and proved our `numerical_policy` concept. Hoisting `std::variant<e4m3fn, e5m2>` + `std::visit` to kernel entry delivered runtime format selection at **1.00x–1.02x** of static concepts, whereas even coarse-grained per-block `virtual` failed the `1.10x` target (`1.16–1.17x`) on fast LUT kernels (C++ forbids virtual function templates like `std::span<T, 32>`), and per-element `virtual` slowed NEON quantization by **5.45x**.
+4. **Fused SwiGLU + FP8 Quantization (`Shazeer 2020`) proves 4-axis extensibility:** `tilecpp::fused_swiglu_quantize_rows` computes branchless 8-wide NEON `SiLU(gate) * up` with register-fused `max_abs_finite` directly into an L1-resident stack tile and immediately quantizes to FP8 (`e4m3fn` or `e5m2`, `per_row` or `per_block`, `sequential` / `NEON` / `scheduler_execution`). It eliminates **100% of intermediate FP32 DRAM allocations (`8–16 MiB → 0 MiB`)**, cuts DRAM traffic by **47%**, and achieves up to **22.58 GB/s** (`1.31x` faster than unfused on `512x4096 per-row`, `17.2x` faster than 1T scalar).
