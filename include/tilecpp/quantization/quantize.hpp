@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,18 @@ concept execution_policy =
              void (*function)(std::size_t)) {
       policy.for_each_row(rows, function);
     };
+
+/// Refined concept for execution policies that statically guarantee sequential
+/// row execution on the calling thread.
+///
+/// Kernels use this refinement to keep error state on the stack (zero heap
+/// allocations) instead of allocating one error slot per row for concurrent
+/// execution policies.
+template <class Policy>
+concept sequential_execution_policy =
+    execution_policy<Policy> &&
+    requires { typename std::bool_constant<Policy::is_sequential>; } &&
+    Policy::is_sequential;
 
 namespace detail {
 
@@ -110,14 +123,26 @@ template <class ScalePolicy>
   return rows * blocks;
 }
 
+[[nodiscard]] inline bool is_valid_scale_value(float scale) noexcept {
+  return (scale > 0.0F) && (scale != std::numeric_limits<float>::infinity());
+}
+
+[[nodiscard]] inline
+#if defined(__clang__) || defined(__GNUC__)
+    __attribute__((noinline))
+#endif
+    error
+    make_invalid_scale_error(float scale, std::string_view operation) {
+  return error{error_code::invalid_scale,
+               std::string(operation) +
+                   ": scale must be finite and positive, got " +
+                   (std::isnan(scale) ? "NaN" : std::to_string(scale))};
+}
+
 [[nodiscard]] inline std::expected<void, error> validate_scale_value(
     float scale, std::string_view operation) {
-  if (!std::isfinite(scale) || scale <= 0.0F) {
-    return std::unexpected(error{
-        error_code::invalid_scale,
-        std::string(operation) +
-            ": scale must be finite and positive, got " +
-            (std::isnan(scale) ? "NaN" : std::to_string(scale))});
+  if (!is_valid_scale_value(scale)) [[unlikely]] {
+    return std::unexpected(make_invalid_scale_error(scale, operation));
   }
   return {};
 }
@@ -174,39 +199,86 @@ template <class NumericalPolicy = e4m3fn,
   const std::size_t columns = input.columns();
   const std::size_t blocks = ScalePolicy::block_count(columns);
   const std::size_t extent = ScalePolicy::block_extent(columns);
-  // One error slot per row: distinct elements may be written concurrently by a
-  // future parallel execution policy, and the first row error is reported.
-  std::vector<std::optional<error>> failures(input.rows());
 
-  execution.for_each_row(input.rows(), [&](std::size_t row) {
-    const std::span<const float> source = input.row(row);
-    const std::span<typename NumericalPolicy::storage_type> destination =
-        output.row(row);
-    for (std::size_t block = 0; block < blocks; ++block) {
-      const std::size_t begin = block * extent;
-      const std::size_t length = std::min(extent, columns - begin);
-      const float scale =
-          ExecutionPolicy::backend::template segment_scale<NumericalPolicy,
-                                                           ScalePolicy>(
-              source.subspan(begin, length));
-      auto valid = detail::validate_scale_value(scale, "quantize_rows");
-      if (!valid) {
-        failures[row] = std::move(valid.error());
-        return;
+  if constexpr (sequential_execution_policy<ExecutionPolicy>) {
+    // Sequential execution policy: zero heap allocations for error slots, and
+    // when the scale policy statically guarantees valid scales, the hot block
+    // loop contains no scale-validation branch or std::string cleanup code.
+    std::optional<error> failure;
+    execution.for_each_row(input.rows(), [&](std::size_t row) {
+      if constexpr (!guaranteed_valid_scale_policy<ScalePolicy,
+                                                   NumericalPolicy>) {
+        if (failure.has_value()) [[unlikely]] {
+          return;
+        }
       }
-      scales[row * blocks + block] = scale;
-      ExecutionPolicy::backend::template quantize_block<NumericalPolicy>(
-          source.subspan(begin, length), destination.subspan(begin, length),
-          scale);
-    }
-  });
-
-  for (auto& failure : failures) {
-    if (failure.has_value()) {
+      const std::span<const float> source = input.row(row);
+      const std::span<typename NumericalPolicy::storage_type> destination =
+          output.row(row);
+      float* const row_scales = scales.data() + row * blocks;
+      for (std::size_t block = 0; block < blocks; ++block) {
+        const std::size_t begin = block * extent;
+        const std::size_t length = std::min(extent, columns - begin);
+        const float scale =
+            ExecutionPolicy::backend::template segment_scale<NumericalPolicy,
+                                                             ScalePolicy>(
+                source.subspan(begin, length));
+        if constexpr (!guaranteed_valid_scale_policy<ScalePolicy,
+                                                     NumericalPolicy>) {
+          if (!detail::is_valid_scale_value(scale)) [[unlikely]] {
+            failure = detail::make_invalid_scale_error(scale, "quantize_rows");
+            return;
+          }
+        }
+        row_scales[block] = scale;
+        ExecutionPolicy::backend::template quantize_block<NumericalPolicy>(
+            source.subspan(begin, length), destination.subspan(begin, length),
+            scale);
+      }
+    });
+    if (failure.has_value()) [[unlikely]] {
       return std::unexpected(std::move(*failure));
     }
+    return {};
+  } else {
+    // Concurrent execution policy: one error slot per row keeps error
+    // reporting data-race free and deterministic (lowest row index wins).
+    std::vector<std::optional<error>> failures(input.rows());
+
+    execution.for_each_row(input.rows(), [&](std::size_t row) {
+      const std::span<const float> source = input.row(row);
+      const std::span<typename NumericalPolicy::storage_type> destination =
+          output.row(row);
+      float* const row_scales = scales.data() + row * blocks;
+      for (std::size_t block = 0; block < blocks; ++block) {
+        const std::size_t begin = block * extent;
+        const std::size_t length = std::min(extent, columns - begin);
+        const float scale =
+            ExecutionPolicy::backend::template segment_scale<NumericalPolicy,
+                                                             ScalePolicy>(
+                source.subspan(begin, length));
+        if constexpr (!guaranteed_valid_scale_policy<ScalePolicy,
+                                                     NumericalPolicy>) {
+          if (!detail::is_valid_scale_value(scale)) [[unlikely]] {
+            failures[row] =
+                detail::make_invalid_scale_error(scale, "quantize_rows");
+            return;
+          }
+        }
+        row_scales[block] = scale;
+        ExecutionPolicy::backend::template quantize_block<NumericalPolicy>(
+            source.subspan(begin, length), destination.subspan(begin, length),
+            scale);
+      }
+    });
+
+    for (auto& failure : failures) {
+      if (failure.has_value()) {
+        return std::unexpected(std::move(*failure));
+      }
+    }
+    return {};
   }
-  return {};
 }
 
 /// Dequantizes FP8 bytes using the scales produced by `quantize_rows`.
@@ -251,34 +323,67 @@ template <class NumericalPolicy = e4m3fn,
   const std::size_t columns = input.columns();
   const std::size_t blocks = ScalePolicy::block_count(columns);
   const std::size_t extent = ScalePolicy::block_extent(columns);
-  // One error slot per row; see quantize_rows.
-  std::vector<std::optional<error>> failures(input.rows());
 
-  execution.for_each_row(input.rows(), [&](std::size_t row) {
-    const std::span<const typename NumericalPolicy::storage_type> source =
-        input.row(row);
-    const std::span<float> destination = output.row(row);
-    for (std::size_t block = 0; block < blocks; ++block) {
-      const std::size_t begin = block * extent;
-      const std::size_t length = std::min(extent, columns - begin);
-      const float scale = scales[row * blocks + block];
-      auto valid = detail::validate_scale_value(scale, "dequantize_rows");
-      if (!valid) {
-        failures[row] = std::move(valid.error());
+  if constexpr (sequential_execution_policy<ExecutionPolicy>) {
+    // Validate caller-supplied scales with a tight branchless check in the hot
+    // loop, constructing `error` (and its std::string) only on the cold path.
+    std::optional<error> failure;
+    execution.for_each_row(input.rows(), [&](std::size_t row) {
+      if (failure.has_value()) [[unlikely]] {
         return;
       }
-      ExecutionPolicy::backend::template dequantize_block<NumericalPolicy>(
-          source.subspan(begin, length), destination.subspan(begin, length),
-          scale);
-    }
-  });
-
-  for (auto& failure : failures) {
-    if (failure.has_value()) {
+      const std::span<const typename NumericalPolicy::storage_type> source =
+          input.row(row);
+      const std::span<float> destination = output.row(row);
+      const float* const row_scales = scales.data() + row * blocks;
+      for (std::size_t block = 0; block < blocks; ++block) {
+        const float scale = row_scales[block];
+        if (!detail::is_valid_scale_value(scale)) [[unlikely]] {
+          failure = detail::make_invalid_scale_error(scale, "dequantize_rows");
+          return;
+        }
+        const std::size_t begin = block * extent;
+        const std::size_t length = std::min(extent, columns - begin);
+        ExecutionPolicy::backend::template dequantize_block<NumericalPolicy>(
+            source.subspan(begin, length), destination.subspan(begin, length),
+            scale);
+      }
+    });
+    if (failure.has_value()) [[unlikely]] {
       return std::unexpected(std::move(*failure));
     }
+    return {};
+  } else {
+    // Concurrent execution policy: one error slot per row.
+    std::vector<std::optional<error>> failures(input.rows());
+
+    execution.for_each_row(input.rows(), [&](std::size_t row) {
+      const std::span<const typename NumericalPolicy::storage_type> source =
+          input.row(row);
+      const std::span<float> destination = output.row(row);
+      const float* const row_scales = scales.data() + row * blocks;
+      for (std::size_t block = 0; block < blocks; ++block) {
+        const float scale = row_scales[block];
+        if (!detail::is_valid_scale_value(scale)) [[unlikely]] {
+          failures[row] =
+              detail::make_invalid_scale_error(scale, "dequantize_rows");
+          return;
+        }
+        const std::size_t begin = block * extent;
+        const std::size_t length = std::min(extent, columns - begin);
+        ExecutionPolicy::backend::template dequantize_block<NumericalPolicy>(
+            source.subspan(begin, length), destination.subspan(begin, length),
+            scale);
+      }
+    });
+
+    for (auto& failure : failures) {
+      if (failure.has_value()) {
+        return std::unexpected(std::move(*failure));
+      }
+    }
+    return {};
   }
-  return {};
 }
 
 }  // namespace tilecpp

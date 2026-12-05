@@ -32,6 +32,10 @@ struct sequential_execution {
   using backend = Backend;
 
   static constexpr std::string_view name = "sequential";
+  /// Statically attests that rows execute one at a time on the calling thread,
+  /// allowing kernels constrained on `sequential_execution_policy` to avoid
+  /// allocating per-row error-slot vectors on the heap.
+  static constexpr bool is_sequential = true;
 
   template <class Function>
   void for_each_row(std::size_t rows, Function&& function) const {
