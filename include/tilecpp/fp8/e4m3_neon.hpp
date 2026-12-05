@@ -239,38 +239,56 @@ inline void quantize_e4m3_block(
   }
 }
 
-/// Dequantizes one segment: `float32(float64(decode(byte)) * float64(scale))`.
-template <std::size_t Extent = std::dynamic_extent>
-inline void dequantize_e4m3_block(
+/// Hybrid `consteval` LUT + NEON dequantizer for any 8-bit numerical policy
+/// that exposes a compile-time `decode_table` (`std::array<float, 256>`).
+///
+/// Combines 1 KiB L1d-resident `consteval` table loads with 128-bit NEON
+/// `vmulq_f32` + `vst1q_f32` vector stores, unrolled to 16 elements per loop
+/// iteration.  Works identically for `e4m3fn`, `e5m2`, and any future FP8
+/// policy satisfying `lookup_decodable_policy`.
+template <class Policy, std::size_t Extent = std::dynamic_extent>
+inline void dequantize_lut_neon_block(
     std::type_identity_t<std::span<const std::uint8_t, Extent>> source,
     std::type_identity_t<std::span<float, Extent>> destination,
     float scale) noexcept {
+  const float* const lut = Policy::decode_table.data();
   const float32x4_t scale_f32 = vdupq_n_f32(scale);
   const std::uint8_t* const src = source.data();
   float* const dst = destination.data();
   const std::size_t count = source.size();
   std::size_t index = 0;
 
-  if constexpr (Extent == std::dynamic_extent || Extent >= 32) {
-    for (; index + 32 <= count; index += 32) {
-      dequantize_8(src + index, dst + index, scale_f32);
-      dequantize_8(src + index + 8, dst + index + 8, scale_f32);
-      dequantize_8(src + index + 16, dst + index + 16, scale_f32);
-      dequantize_8(src + index + 24, dst + index + 24, scale_f32);
-    }
-  }
-  if constexpr (Extent == std::dynamic_extent || (Extent % 32) != 0) {
+  auto deq4 = [lut, src, dst, scale_f32](std::size_t offset) noexcept {
+    const float32x4_t v = {lut[src[offset]], lut[src[offset + 1]],
+                           lut[src[offset + 2]], lut[src[offset + 3]]};
+    vst1q_f32(dst + offset, vmulq_f32(v, scale_f32));
+  };
+
+  if constexpr (Extent == std::dynamic_extent || Extent >= 8) {
     for (; index + 8 <= count; index += 8) {
-      dequantize_8(src + index, dst + index, scale_f32);
+      deq4(index);
+      deq4(index + 4);
     }
   }
   if constexpr (Extent == std::dynamic_extent || (Extent % 8) != 0) {
-    for (; index < count; ++index) {
-      const float decoded = e4m3fn::decode(src[index]);
-      dst[index] = static_cast<float>(
-          static_cast<double>(decoded) * static_cast<double>(scale));
+    for (; index + 4 <= count; index += 4) {
+      deq4(index);
     }
   }
+  if constexpr (Extent == std::dynamic_extent || (Extent % 4) != 0) {
+    for (; index < count; ++index) {
+      dst[index] = lut[src[index]] * scale;
+    }
+  }
+}
+
+/// Dequantizes one segment: `float32(float64(decode(byte)) * float64(scale))`.
+template <std::size_t Extent = std::dynamic_extent>
+inline void dequantize_e4m3_block(
+    std::type_identity_t<std::span<const std::uint8_t, Extent>> source,
+    std::type_identity_t<std::span<float, Extent>> destination,
+    float scale) noexcept {
+  dequantize_lut_neon_block<e4m3fn, Extent>(source, destination, scale);
 }
 
 /// Largest finite magnitude in `values`; identical to

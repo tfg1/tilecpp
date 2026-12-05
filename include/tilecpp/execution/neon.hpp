@@ -29,13 +29,21 @@
 
 namespace tilecpp {
 
-/// NEON conversion backend for E4M3FN.
+/// Concept satisfied by any 8-bit numerical policy exposing a compile-time
+/// 256-entry `float` decode lookup table (e.g. `e4m3fn` and `e5m2`).
+template <class Policy>
+concept lookup_decodable_policy =
+    std::same_as<typename Policy::storage_type, std::uint8_t> && requires {
+      { Policy::decode_table } -> std::convertible_to<std::span<const float, 256>>;
+    };
+
+/// NEON conversion backend for FP8 policies.
 ///
-/// Only `e4m3fn` has a vectorized conversion in this milestone; other
-/// numerical policies fall back to `scalar_backend`, so a policy addition does
-/// not silently change numerical behavior.  Scale reductions for the built-in
-/// max-abs policies are vectorized with the same rule as the scalar reduction;
-/// custom scaling policies always use their own `compute`.
+/// Quantization is vectorized for `e4m3fn` (other numerical policies fall back
+/// to `scalar_backend`).  Dequantization automatically uses the hybrid
+/// `consteval` LUT + NEON `vmulq_f32` kernel for any policy satisfying
+/// `lookup_decodable_policy` (both `e4m3fn` and `e5m2`!).  Scale reductions
+/// for built-in max-abs policies are vectorized bit-identically.
 struct neon_backend {
   static constexpr std::string_view name = "neon";
 
@@ -72,8 +80,9 @@ struct neon_backend {
           std::span<const typename NumericalPolicy::storage_type, Extent>>
           source,
       std::type_identity_t<std::span<float, Extent>> destination, float scale) {
-    if constexpr (std::same_as<NumericalPolicy, e4m3fn>) {
-      detail::neon::dequantize_e4m3_block<Extent>(source, destination, scale);
+    if constexpr (lookup_decodable_policy<NumericalPolicy>) {
+      detail::neon::dequantize_lut_neon_block<NumericalPolicy, Extent>(
+          source, destination, scale);
     } else {
       scalar_backend::template dequantize_block<NumericalPolicy, Extent>(
           source, destination, scale);
