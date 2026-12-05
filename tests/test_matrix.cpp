@@ -1,9 +1,12 @@
+#include <array>
 #include <cstddef>
 #include <limits>
+#include <memory_resource>
 #include <span>
 #include <utility>
 
 #include "test_harness.hpp"
+#include "tilecpp/async/batch.hpp"
 #include "tilecpp/buffer.hpp"
 #include "tilecpp/matrix_view.hpp"
 
@@ -184,6 +187,44 @@ TILECPP_TEST(matrix_view_mdspan_and_layout_right) {
       CHECKED(tilecpp::contiguous_matrix_view<const float>::from_mdspan(raw))
           .value();
   CHECK((wrapped[0, 1] == 2.0F));
+}
+
+TILECPP_TEST(buffer_pmr_and_for_overwrite) {
+  std::array<std::byte, 4096> stack_arena{};
+  std::pmr::monotonic_buffer_resource arena(
+      stack_arena.data(), stack_arena.size(), std::pmr::null_memory_resource());
+
+  owning_buffer<float> zeroed(16, &arena);
+  CHECK(zeroed.size() == 16U);
+  CHECK(zeroed.memory_resource() == &arena);
+  for (float v : zeroed) {
+    CHECK(v == 0.0F);
+  }
+
+  auto raw = owning_buffer<float>::for_overwrite(32, &arena);
+  CHECK(raw.size() == 32U);
+  CHECK(raw.memory_resource() == &arena);
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = static_cast<float>(i);
+  }
+  owning_buffer<float> moved = std::move(raw);
+  CHECK(raw.empty());
+  CHECK(moved.size() == 32U);
+  CHECK(moved[31] == 31.0F);
+
+  tilecpp::tensor_pool_resource pool;
+  const float* first_ptr = nullptr;
+  {
+    auto b = tilecpp::async::batch<>::create_for_overwrite(4, 32, &pool);
+    CHECK(b.has_value());
+    CHECK(b->rows() == 4U);
+    CHECK(b->columns() == 32U);
+    first_ptr = b->input().data();
+  }
+  // Re-allocating the same shape reuses the pooled slab (zero OS alloc).
+  auto b2 = tilecpp::async::batch<>::create_for_overwrite(4, 32, &pool);
+  CHECK(b2.has_value());
+  CHECK(b2->input().data() == first_ptr);
 }
 
 }  // namespace

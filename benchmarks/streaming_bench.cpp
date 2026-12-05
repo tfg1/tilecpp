@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory_resource>
 #include <new>
 #include <random>
 #include <utility>
@@ -23,6 +24,7 @@ namespace {
 
 std::atomic<std::size_t> live_bytes{0};
 std::atomic<std::size_t> peak_bytes{0};
+std::atomic<std::size_t> alloc_count{0};
 
 constexpr std::size_t header_bytes = 16;
 
@@ -32,6 +34,7 @@ struct alloc_header {
 };
 
 void record_alloc(std::size_t size) noexcept {
+  alloc_count.fetch_add(1, std::memory_order_relaxed);
   const std::size_t now =
       live_bytes.fetch_add(size, std::memory_order_relaxed) + size;
   std::size_t peak = peak_bytes.load(std::memory_order_relaxed);
@@ -120,8 +123,13 @@ constexpr std::size_t kUnitSize = 8;
       .count();
 }
 
-[[nodiscard]] batch_t make_filled_batch(const std::vector<float>& template_in) {
-  auto created = batch_t::create(kRows, kCols);
+[[nodiscard]] batch_t make_filled_batch(
+    const std::vector<float>& template_in,
+    std::pmr::memory_resource* resource = nullptr,
+    bool for_overwrite = false) {
+  auto created = for_overwrite
+                     ? batch_t::create_for_overwrite(kRows, kCols, resource)
+                     : batch_t::create(kRows, kCols, resource);
   if (!created) {
     std::exit(EXIT_FAILURE);
   }
@@ -139,6 +147,7 @@ constexpr std::size_t kUnitSize = 8;
 struct metrics {
   double peak_delta_mib = 0.0;
   double gbps = 0.0;
+  std::size_t allocs = 0;
   std::uint64_t checksum = 0;
 };
 
@@ -147,6 +156,8 @@ struct metrics {
                                     std::size_t num_batches,
                                     std::size_t in_flight) {
   const std::size_t baseline_live = live_bytes.load(std::memory_order_relaxed);
+  const std::size_t baseline_allocs =
+      alloc_count.load(std::memory_order_relaxed);
   peak_bytes.store(baseline_live, std::memory_order_relaxed);
 
   async::execution_options opts;
@@ -179,21 +190,28 @@ struct metrics {
   const double bytes =
       static_cast<double>(num_batches) *
       (static_cast<double>(kRows * kCols) * 5.0 + static_cast<double>(kRows) * 4.0);
-  return {delta_mib, bytes / elapsed_s / 1.0e9, hash};
+  const std::size_t delta_allocs =
+      alloc_count.load(std::memory_order_relaxed) - baseline_allocs;
+  return {delta_mib, bytes / elapsed_s / 1.0e9, delta_allocs, hash};
 }
 
-async::generator<batch_t> yield_batches(const std::vector<float>& template_in,
-                                        std::size_t num_batches) {
+async::generator<batch_t> yield_batches(
+    const std::vector<float>& template_in, std::size_t num_batches,
+    std::pmr::memory_resource* resource = nullptr,
+    bool for_overwrite = false) {
   for (std::size_t i = 0; i < num_batches; ++i) {
-    co_yield make_filled_batch(template_in);
+    co_yield make_filled_batch(template_in, resource, for_overwrite);
   }
 }
 
-[[nodiscard]] metrics measure_streaming(async::thread_pool& pool,
-                                        const std::vector<float>& template_in,
-                                        std::size_t num_batches,
-                                        std::size_t in_flight) {
+[[nodiscard]] metrics measure_streaming(
+    async::thread_pool& pool, const std::vector<float>& template_in,
+    std::size_t num_batches, std::size_t in_flight,
+    std::pmr::memory_resource* resource = nullptr,
+    bool for_overwrite = false) {
   const std::size_t baseline_live = live_bytes.load(std::memory_order_relaxed);
+  const std::size_t baseline_allocs =
+      alloc_count.load(std::memory_order_relaxed);
   peak_bytes.store(baseline_live, std::memory_order_relaxed);
 
   async::execution_options opts;
@@ -204,7 +222,8 @@ async::generator<batch_t> yield_batches(const std::vector<float>& template_in,
   const double start = now_ns();
   std::uint64_t hash = 0;
   {
-    auto stream = yield_batches(template_in, num_batches);
+    auto stream =
+        yield_batches(template_in, num_batches, resource, for_overwrite);
     const auto summary = async::run_streaming_batches<policy, backend>(
         pool, std::move(stream),
         [&](std::size_t, async::batch_outcome outcome) {
@@ -226,7 +245,9 @@ async::generator<batch_t> yield_batches(const std::vector<float>& template_in,
   const double bytes =
       static_cast<double>(num_batches) *
       (static_cast<double>(kRows * kCols) * 5.0 + static_cast<double>(kRows) * 4.0);
-  return {delta_mib, bytes / elapsed_s / 1.0e9, hash};
+  const std::size_t delta_allocs =
+      alloc_count.load(std::memory_order_relaxed) - baseline_allocs;
+  return {delta_mib, bytes / elapsed_s / 1.0e9, delta_allocs, hash};
 }
 
 }  // namespace
@@ -239,42 +260,54 @@ int main() {
   }
 
   async::thread_pool pool(kWorkers);
-  // Warm up
+  tilecpp::tensor_pool_resource pmr_pool;
+
+  // Warm up (also primes pmr_pool steady-state slabs)
   (void)measure_eager(pool, template_in, 4, 2);
   (void)measure_streaming(pool, template_in, 4, 2);
+  (void)measure_streaming(pool, template_in, 8, 8, &pmr_pool, true);
 
   std::printf(
-      "TileCpp streaming benchmark: eager run_batches vs coroutine generator "
+      "TileCpp streaming benchmark: eager vs coroutine stream vs stream+pmr "
       "(512x4096, %zu workers, unit=%zu)\n",
       kWorkers, kUnitSize);
   std::printf(
-      "%-8s %-9s %14s %14s %10s %12s %12s\n", "batches", "in_flight",
-      "eager peak MiB", "stream peak MiB", "RAM saved", "eager GB/s",
-      "stream GB/s");
+      "%-7s %-6s %9s %9s %8s %9s %9s %9s %9s %11s\n", "batches", "flight",
+      "eager MiB", "strm MiB", "RAM save", "eag GB/s", "stm GB/s",
+      "pmr GB/s", "pmr/eag", "allocs(e/p)");
 
   for (const std::size_t n : {std::size_t{8}, std::size_t{16}}) {
     for (const std::size_t flight :
          {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
-      std::vector<double> eager_gbps, stream_gbps;
+      std::vector<double> eager_gbps, stream_gbps, pmr_gbps;
       double eager_peak = 0.0, stream_peak = 0.0;
+      std::size_t eager_allocs = 0, pmr_allocs = 0;
       for (int r = 0; r < 5; ++r) {
         const auto e = measure_eager(pool, template_in, n, flight);
         const auto s = measure_streaming(pool, template_in, n, flight);
-        if (e.checksum != s.checksum) {
+        const auto p =
+            measure_streaming(pool, template_in, n, flight, &pmr_pool, true);
+        if (e.checksum != s.checksum || e.checksum != p.checksum) {
           std::fprintf(stderr, "checksum mismatch!\n");
           return 1;
         }
         eager_peak = std::max(eager_peak, e.peak_delta_mib);
         stream_peak = std::max(stream_peak, s.peak_delta_mib);
+        eager_allocs = e.allocs;
+        pmr_allocs = p.allocs;
         eager_gbps.push_back(e.gbps);
         stream_gbps.push_back(s.gbps);
+        pmr_gbps.push_back(p.gbps);
       }
       std::sort(eager_gbps.begin(), eager_gbps.end());
       std::sort(stream_gbps.begin(), stream_gbps.end());
-      std::printf("%-8zu %-9zu %14.2f %14.2f %9.2fx %12.2f %12.2f\n", n,
-                  flight, eager_peak, stream_peak,
-                  eager_peak / std::max(stream_peak, 0.01), eager_gbps[2],
-                  stream_gbps[2]);
+      std::sort(pmr_gbps.begin(), pmr_gbps.end());
+      std::printf(
+          "%-7zu %-6zu %9.2f %9.2f %7.2fx %9.2f %9.2f %9.2f %8.2fx %5zu/%-5zu\n",
+          n, flight, eager_peak, stream_peak,
+          eager_peak / std::max(stream_peak, 0.01), eager_gbps[2],
+          stream_gbps[2], pmr_gbps[2], pmr_gbps[2] / eager_gbps[2],
+          eager_allocs, pmr_allocs);
     }
   }
   return 0;
