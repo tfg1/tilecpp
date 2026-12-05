@@ -10,6 +10,15 @@ namespace {
 
 using tilecpp::e4m3fn;
 
+// Compile-time verification enabled by `consteval` LUT & `constexpr` encode:
+static_assert(e4m3fn::decode_table.size() == 256U);
+static_assert(e4m3fn::decode(0x38U) == 1.0F);
+static_assert(e4m3fn::decode(0x7EU) == 448.0F);
+static_assert(e4m3fn::encode(e4m3fn::decode(0x7EU)) == 0x7EU);
+static_assert(e4m3fn::encode(0.0009765625F) == 0x00U);  // 2^-10 tie -> 0
+static_assert(e4m3fn::encode(0.0029296875F) == 0x02U);  // 1.5*2^-9 tie -> 2*2^-9
+static_assert(e4m3fn::encode(0.0146484375F) == 0x08U);  // 7.5*2^-9 tie -> 0x08
+
 [[nodiscard]] float from_bits(std::uint32_t bits) {
   return std::bit_cast<float>(bits);
 }
