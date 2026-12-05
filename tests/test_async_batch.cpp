@@ -138,7 +138,7 @@ TILECPP_TEST(async_batch_layout) {
     CHECK(value.element_count() == 30);
   }
   {
-    for (const auto [rows, columns] :
+    for (const auto& [rows, columns] :
          {std::pair<std::size_t, std::size_t>{0, 5},
           std::pair<std::size_t, std::size_t>{4, 0},
           std::pair<std::size_t, std::size_t>{0, 0}}) {
