@@ -55,6 +55,7 @@
 
 #include "tilecpp/async/batch.hpp"
 #include "tilecpp/async/config.hpp"
+#include "tilecpp/async/generator.hpp"
 #include "tilecpp/async/thread_pool.hpp"
 #include "tilecpp/execution/sequential.hpp"
 #include "tilecpp/quantization/quantize.hpp"
@@ -325,6 +326,9 @@ template <class Backend, class ScalePolicy>
            if (cancellation_observed(*state)) [[unlikely]] {
              return stdexec::just_stopped();
            }
+           // Release the FP32 input buffer (80% of payload RAM) before
+           // delivering the read-only quantized result.
+           state->storage->input = owning_buffer<float>{};
            return stdexec::just(batch_access::make_result(state->storage));
          });
 }
@@ -366,6 +370,7 @@ template <class Backend, class ScalePolicy>
   if (state->token.stop_requested()) {
     return batch_outcome::stopped();
   }
+  state->storage->input = owning_buffer<float>{};
   return batch_outcome::delivered(batch_access::make_result(state->storage));
 }
 
@@ -715,6 +720,301 @@ template <class ScalePolicy = per_row_scale<e4m3fn>,
   };
   return detail::run_windowed_batches(count, options.max_batches_in_flight,
                                       scheduler, std::move(make));
+}
+
+/// Summary produced by `run_streaming_batches`.
+struct streaming_run_summary {
+  std::size_t batches_processed = 0;
+  std::size_t delivered = 0;
+  std::size_t failed = 0;
+  std::size_t stopped = 0;
+  std::size_t peak_in_flight = 0;
+  std::chrono::nanoseconds wall_time{};
+};
+
+namespace detail {
+
+/// Reusable slot holding one non-movable P2300 operation state for bounded-
+/// memory streaming admission.
+template <class Operation>
+class reusable_operation_slot {
+ public:
+  reusable_operation_slot() noexcept = default;
+  reusable_operation_slot(const reusable_operation_slot&) = delete;
+  reusable_operation_slot& operator=(const reusable_operation_slot&) = delete;
+  reusable_operation_slot(reusable_operation_slot&&) = delete;
+  reusable_operation_slot& operator=(reusable_operation_slot&&) = delete;
+
+  ~reusable_operation_slot() { destroy(); }
+
+  template <class Factory>
+  void emplace(Factory&& factory) {
+    destroy();
+    ::new (static_cast<void*>(storage_))
+        Operation(std::forward<Factory>(factory)());
+    constructed_ = true;
+  }
+
+  void destroy() noexcept {
+    if (constructed_) {
+      ptr()->~Operation();
+      constructed_ = false;
+    }
+  }
+
+  [[nodiscard]] Operation& get() noexcept { return *ptr(); }
+
+ private:
+  [[nodiscard]] Operation* ptr() noexcept {
+    return std::launder(reinterpret_cast<Operation*>(storage_));
+  }
+
+  alignas(Operation) std::byte storage_[sizeof(Operation)];
+  bool constructed_ = false;
+};
+
+struct streaming_slot_meta {
+  std::size_t batch_index = 0;
+  bool occupied = false;
+  bool finished = false;
+  completion_slot completion{};
+};
+
+struct streaming_receiver {
+  using receiver_concept = stdexec::receiver_t;
+  using scheduler_type = thread_pool::scheduler_type;
+  using environment = driver_receiver::environment;
+
+  streaming_slot_meta* meta = nullptr;
+  std::mutex* mutex = nullptr;
+  std::condition_variable* condition = nullptr;
+  std::size_t* ready_count = nullptr;
+  scheduler_type scheduler;
+
+  [[nodiscard]] environment get_env() const noexcept {
+    return environment{scheduler};
+  }
+
+  void set_value(batch_result result) noexcept {
+    finish(batch_outcome::delivered(std::move(result)));
+  }
+  void set_value(batch_outcome outcome) noexcept { finish(std::move(outcome)); }
+  void set_error(error failure) noexcept {
+    finish(batch_outcome::failed(std::move(failure)));
+  }
+  void set_error(std::exception_ptr failure) noexcept {
+    try {
+      std::rethrow_exception(failure);
+    } catch (const error& err) {
+      finish(batch_outcome::failed(err));
+    } catch (const std::exception& exc) {
+      finish(batch_outcome::failed(error{
+          error_code::unsupported_input,
+          std::string("quantize_batch: asynchronous exception: ") +
+              exc.what()}));
+    } catch (...) {
+      finish(batch_outcome::failed(error{
+          error_code::unsupported_input,
+          "quantize_batch: asynchronous non-standard exception"}));
+    }
+  }
+  void set_stopped() noexcept { finish(batch_outcome::stopped()); }
+
+ private:
+  void finish(batch_outcome outcome) noexcept {
+    {
+      const std::lock_guard<std::mutex> lock(*mutex);
+      meta->completion.outcome = std::move(outcome);
+      meta->completion.finished = std::chrono::steady_clock::now();
+      meta->finished = true;
+      ++*ready_count;
+    }
+    condition->notify_one();
+  }
+};
+
+template <class ScalePolicy, class MakeSender, class Consumer>
+[[nodiscard]] streaming_run_summary run_streaming_window(
+    generator<batch<ScalePolicy>>& stream, std::size_t limit,
+    thread_pool::scheduler_type scheduler, MakeSender make_sender,
+    Consumer&& on_complete, std::stop_token token) {
+  streaming_run_summary summary;
+  limit = std::max<std::size_t>(limit, 1);
+
+  using sender_type = decltype(make_sender(std::declval<batch<ScalePolicy>>()));
+  using operation_type = decltype(stdexec::connect(
+      std::declval<sender_type>(), std::declval<streaming_receiver>()));
+  static_assert(stdexec::sender<sender_type>);
+
+  // Only `limit` operation states and batches are ever live simultaneously!
+  auto slots = std::make_unique<reusable_operation_slot<operation_type>[]>(limit);
+  std::vector<streaming_slot_meta> metas(limit);
+
+  std::mutex mutex;
+  std::condition_variable condition;
+  std::size_t ready_count = 0;
+
+  const auto run_start = std::chrono::steady_clock::now();
+  std::size_t active = 0;
+  std::size_t submitted = 0;
+  bool exhausted = false;
+
+  while (true) {
+    // Admit lazily from the coroutine generator while window capacity remains.
+    while (active < limit && !exhausted) {
+      if (token.stop_requested()) {
+        exhausted = true;
+        break;
+      }
+      auto next_batch = stream.next();
+      if (!next_batch.has_value()) {
+        exhausted = true;
+        break;
+      }
+      std::size_t slot_index = 0;
+      for (; slot_index < limit; ++slot_index) {
+        if (!metas[slot_index].occupied) {
+          break;
+        }
+      }
+      metas[slot_index].occupied = true;
+      metas[slot_index].finished = false;
+      metas[slot_index].batch_index = submitted++;
+      metas[slot_index].completion = {};
+      metas[slot_index].completion.started = std::chrono::steady_clock::now();
+
+      slots[slot_index].emplace([&]() {
+        return stdexec::connect(
+            make_sender(std::move(*next_batch)),
+            streaming_receiver{&metas[slot_index], &mutex, &condition,
+                               &ready_count, scheduler});
+      });
+      stdexec::start(slots[slot_index].get());
+      ++active;
+      summary.peak_in_flight = std::max(summary.peak_in_flight, active);
+    }
+
+    if (active == 0) {
+      break;
+    }
+
+    std::vector<std::size_t> finished_slots;
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      condition.wait(lock, [&ready_count]() { return ready_count > 0; });
+      for (std::size_t i = 0; i < limit; ++i) {
+        if (metas[i].occupied && metas[i].finished) {
+          finished_slots.push_back(i);
+        }
+      }
+      ready_count -= finished_slots.size();
+    }
+
+    for (const std::size_t idx : finished_slots) {
+      const std::size_t batch_idx = metas[idx].batch_index;
+      batch_outcome outcome =
+          metas[idx].completion.outcome.has_value()
+              ? std::move(*metas[idx].completion.outcome)
+              : batch_outcome::failed(error{
+                    error_code::unsupported_input,
+                    "quantize_batch: batch completed without an outcome"});
+      // Destroy op state on driver thread -> frees batch buffers immediately!
+      slots[idx].destroy();
+      metas[idx].completion.outcome.reset();
+      metas[idx].occupied = false;
+      metas[idx].finished = false;
+      --active;
+
+      ++summary.batches_processed;
+      if (outcome.is_delivered()) {
+        ++summary.delivered;
+      } else if (outcome.is_failed()) {
+        ++summary.failed;
+      } else {
+        ++summary.stopped;
+      }
+      on_complete(batch_idx, std::move(outcome));
+    }
+  }
+
+  summary.wall_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - run_start);
+  return summary;
+}
+
+}  // namespace detail
+
+/// Lazily streams batches from a C++20/23 coroutine `generator<batch>` through
+/// a bounded `max_batches_in_flight` window.
+///
+/// Unlike eager `run_batches` (which constructs all N batches and operation
+/// states up front so peak RAM scales with N), `run_streaming_batches` only
+/// resumes the generator when a window slot frees up and destroys each
+/// operation state immediately after invoking `on_complete`.  Peak heap memory
+/// therefore scales with `max_batches_in_flight`, not total dataset size.
+template <class ScalePolicy = per_row_scale<e4m3fn>,
+          class Backend = scalar_backend, class Consumer>
+[[nodiscard]] streaming_run_summary run_streaming_batches(
+    thread_pool& pool, generator<batch<ScalePolicy>> stream,
+    Consumer&& on_complete, execution_options options = {},
+    run_mode mode = run_mode::sender, std::stop_token token = {}) {
+  streaming_run_summary summary;
+  if (auto valid = detail::validate_options(options); !valid) {
+    while (auto next_batch = stream.next()) {
+      (void)next_batch;
+      ++summary.batches_processed;
+      ++summary.failed;
+      on_complete(summary.batches_processed - 1,
+                  batch_outcome::failed(valid.error()));
+    }
+    return summary;
+  }
+
+  const auto run_start = std::chrono::steady_clock::now();
+  if (mode == run_mode::sequential) {
+    while (!token.stop_requested()) {
+      auto next_batch = stream.next();
+      if (!next_batch.has_value()) {
+        break;
+      }
+      const std::size_t idx = summary.batches_processed++;
+      summary.peak_in_flight = 1;
+      auto outcome = run_batch_sequential<ScalePolicy, Backend>(
+          std::move(*next_batch), options, token);
+      if (outcome.is_delivered()) {
+        ++summary.delivered;
+      } else if (outcome.is_failed()) {
+        ++summary.failed;
+      } else {
+        ++summary.stopped;
+      }
+      on_complete(idx, std::move(outcome));
+    }
+    summary.wall_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - run_start);
+    return summary;
+  }
+
+  const auto scheduler = pool.scheduler();
+  if (mode == run_mode::sender) {
+    auto make = [scheduler, options, token](batch<ScalePolicy> value) {
+      return quantize_batch_sender<ScalePolicy, Backend>(
+          scheduler, std::move(value), options, token);
+    };
+    return detail::run_streaming_window(stream, options.max_batches_in_flight,
+                                        scheduler, std::move(make),
+                                        std::forward<Consumer>(on_complete),
+                                        token);
+  }
+
+  auto make = [scheduler, options, token](batch<ScalePolicy> value) {
+    return quantize_batch_task<ScalePolicy, Backend>(
+        scheduler, std::move(value), options, token);
+  };
+  return detail::run_streaming_window(stream, options.max_batches_in_flight,
+                                      scheduler, std::move(make),
+                                      std::forward<Consumer>(on_complete),
+                                      token);
 }
 
 }  // namespace tilecpp::async

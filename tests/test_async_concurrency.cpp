@@ -586,4 +586,54 @@ TILECPP_TEST(scheduler_execution_policy_runs_kernels_in_parallel) {
       error_code::invalid_scale);
 }
 
+async::generator<async::batch<per_row_scale<e4m3fn>>> yield_test_batches(
+    std::size_t count, std::size_t rows, std::size_t columns,
+    std::atomic<std::size_t>& yielded) {
+  for (std::size_t i = 0; i < count; ++i) {
+    yielded.fetch_add(1, std::memory_order_relaxed);
+    co_yield make_batch<per_row_scale<e4m3fn>>(rows, columns, 42U);
+  }
+}
+
+TILECPP_TEST(streaming_generator_bounds_in_flight_and_matches_reference) {
+  using policy = per_row_scale<e4m3fn>;
+  constexpr std::size_t total_batches = 6;
+  constexpr std::size_t rows = 16;
+  constexpr std::size_t columns = 64;
+
+  const auto expected = reference_quantize<policy, tilecpp::scalar_backend>(
+      make_batch<policy>(rows, columns, 42U));
+
+  for (const auto mode : {async::run_mode::sequential, async::run_mode::sender,
+                          async::run_mode::coroutine}) {
+    async::thread_pool pool(3);
+    std::atomic<std::size_t> yielded{0};
+    auto stream = yield_test_batches(total_batches, rows, columns, yielded);
+
+    async::execution_options opts;
+    opts.workers = 3;
+    opts.unit_size = 4;
+    opts.max_batches_in_flight = 2;
+
+    std::size_t consumed = 0;
+    const auto summary = async::run_streaming_batches<policy>(
+        pool, std::move(stream),
+        [&](std::size_t /*index*/, async::batch_outcome outcome) {
+          CHECK(outcome.is_delivered());
+          tilecpp_async_test::check_matches_reference(outcome, expected,
+                                                      "streaming batch");
+          ++consumed;
+        },
+        opts, mode);
+
+    CHECK(summary.batches_processed == total_batches);
+    CHECK(summary.delivered == total_batches);
+    CHECK(summary.failed == 0U);
+    CHECK(summary.stopped == 0U);
+    CHECK(summary.peak_in_flight <= opts.max_batches_in_flight);
+    CHECK(yielded.load() == total_batches);
+    CHECK(consumed == total_batches);
+  }
+}
+
 }  // namespace
