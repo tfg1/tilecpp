@@ -43,6 +43,8 @@ template <class T>
 }
 
 static_assert(tilecpp::native_simd_available);
+static_assert(tilecpp::lookup_decodable_policy<tilecpp::e4m3fn>);
+static_assert(tilecpp::lookup_decodable_policy<tilecpp::e5m2>);
 static_assert(tilecpp::execution_policy<tilecpp::sequential_neon>);
 static_assert(
     tilecpp::conversion_backend<tilecpp::neon_backend, e4m3fn,

@@ -123,6 +123,26 @@ target_include_directories(tilecpp PUBLIC
 target_compile_features(tilecpp PUBLIC cxx_std_23)
 target_link_libraries(tilecpp PUBLIC tilecpp_stdexec)
 
+# Apple Clang 16 / older libc++ gates <stop_token> behind -fexperimental-library.
+include(CheckCXXSourceCompiles)
+set(_tilecpp_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+set(CMAKE_REQUIRED_FLAGS "-std=c++23")
+check_cxx_source_compiles(
+  "#include <stop_token>\nint main() { std::stop_source s; return s.stop_requested() ? 1 : 0; }\n"
+  TILECPP_HAS_STD_STOP_TOKEN)
+if(NOT TILECPP_HAS_STD_STOP_TOKEN)
+  set(CMAKE_REQUIRED_FLAGS "-std=c++23 -fexperimental-library")
+  check_cxx_source_compiles(
+    "#include <stop_token>\nint main() { std::stop_source s; return s.stop_requested() ? 1 : 0; }\n"
+    TILECPP_HAS_STD_STOP_TOKEN_EXPERIMENTAL)
+  if(TILECPP_HAS_STD_STOP_TOKEN_EXPERIMENTAL)
+    message(STATUS "TileCpp: enabling -fexperimental-library for std::stop_token")
+    target_compile_options(tilecpp PUBLIC -fexperimental-library)
+    target_link_options(tilecpp PUBLIC -fexperimental-library)
+  endif()
+endif()
+set(CMAKE_REQUIRED_FLAGS "${_tilecpp_saved_flags}")
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------

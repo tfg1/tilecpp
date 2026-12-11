@@ -18,10 +18,18 @@ using tilecpp::owning_buffer;
 
 static_assert(tilecpp::numerical_policy<e4m3fn>);
 static_assert(tilecpp::execution_policy<tilecpp::sequential>);
+static_assert(tilecpp::sequential_execution_policy<tilecpp::sequential>);
 static_assert(
     tilecpp::scale_policy<tilecpp::per_row_scale<e4m3fn>, e4m3fn>);
+static_assert(
+    tilecpp::guaranteed_valid_scale_policy<tilecpp::per_row_scale<e4m3fn>,
+                                           e4m3fn>);
+static_assert(
+    tilecpp::guaranteed_valid_scale_policy<tilecpp::per_block_scale<e4m3fn, 32>,
+                                           e4m3fn>);
 static_assert(!tilecpp::numerical_policy<int>);
 static_assert(!tilecpp::execution_policy<int>);
+static_assert(!tilecpp::sequential_execution_policy<int>);
 
 /// A broken scale policy used to exercise runtime policy validation.
 template <class NumericalPolicy>
@@ -40,6 +48,26 @@ struct zero_scale_policy {
     return 0.0F;
   }
 };
+
+static_assert(tilecpp::scale_policy<zero_scale_policy<e4m3fn>, e4m3fn>);
+static_assert(
+    !tilecpp::guaranteed_valid_scale_policy<zero_scale_policy<e4m3fn>, e4m3fn>);
+
+/// A minimal non-sequential execution policy used to verify the concurrent
+/// fallback branch (per-row error slots) when `sequential_execution_policy` is
+/// not modeled.
+struct non_sequential_policy {
+  using backend = tilecpp::scalar_backend;
+  template <class Function>
+  void for_each_row(std::size_t rows, Function&& function) const {
+    for (std::size_t row = 0; row < rows; ++row) {
+      std::forward<Function>(function)(row);
+    }
+  }
+};
+
+static_assert(tilecpp::execution_policy<non_sequential_policy>);
+static_assert(!tilecpp::sequential_execution_policy<non_sequential_policy>);
 
 /// A scale policy whose block count does not tile the columns.
 template <class NumericalPolicy>

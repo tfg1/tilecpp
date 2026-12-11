@@ -523,4 +523,117 @@ TILECPP_TEST(async_block_granularity_units_do_not_overlap_scales) {
                                               "block units");
 }
 
+TILECPP_TEST(scheduler_execution_policy_runs_kernels_in_parallel) {
+  using sched_exec = tilecpp::scheduler_execution<
+      async::thread_pool::scheduler_type,
+      typename tilecpp::vectorized_sequential::backend>;
+  static_assert(tilecpp::execution_policy<sched_exec>);
+  static_assert(!tilecpp::sequential_execution_policy<sched_exec>);
+
+  constexpr std::size_t rows = 64;
+  constexpr std::size_t columns = 128;
+  tilecpp::owning_buffer<float> input(rows * columns);
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(static_cast<int>(i % 41) - 20) * 0.25F;
+  }
+  const auto in_view =
+      CHECKED(tilecpp::contiguous_matrix_view<const float>::create(
+                  input.span(), rows, columns))
+          .value();
+
+  tilecpp::owning_buffer<std::uint8_t> seq_bytes(rows * columns);
+  tilecpp::owning_buffer<float> seq_scales(rows);
+  const auto seq_out =
+      CHECKED(tilecpp::contiguous_matrix_view<std::uint8_t>::create(
+                  seq_bytes.span(), rows, columns))
+          .value();
+  CHECKED((tilecpp::quantize_rows<e4m3fn, per_row_scale<e4m3fn>,
+                                  tilecpp::vectorized_sequential>(
+      in_view, seq_out, seq_scales.span())));
+
+  async::thread_pool pool(4);
+  tilecpp::owning_buffer<std::uint8_t> par_bytes(rows * columns);
+  tilecpp::owning_buffer<float> par_scales(rows);
+  const auto par_out =
+      CHECKED(tilecpp::contiguous_matrix_view<std::uint8_t>::create(
+                  par_bytes.span(), rows, columns))
+          .value();
+  sched_exec exec{pool.scheduler(), 4};
+  CHECKED((tilecpp::quantize_rows<e4m3fn, per_row_scale<e4m3fn>, sched_exec>(
+      in_view, par_out, par_scales.span(), exec)));
+
+  for (std::size_t i = 0; i < rows * columns; ++i) {
+    CHECK(seq_bytes[i] == par_bytes[i]);
+  }
+  for (std::size_t i = 0; i < rows; ++i) {
+    CHECK(seq_scales[i] == par_scales[i]);
+  }
+
+  // Verify dequantize_rows also accepts the parallel P2300 scheduler policy
+  // and rejects invalid scales cleanly without data races.
+  tilecpp::owning_buffer<float> par_deq(rows * columns);
+  const auto par_deq_view =
+      CHECKED(tilecpp::contiguous_matrix_view<float>::create(
+                  par_deq.span(), rows, columns))
+          .value();
+  CHECKED((tilecpp::dequantize_rows<e4m3fn, per_row_scale<e4m3fn>, sched_exec>(
+      par_out, par_scales.span(), par_deq_view, exec)));
+
+  par_scales[17] = -1.0F;
+  CHECK_ERROR(
+      (tilecpp::dequantize_rows<e4m3fn, per_row_scale<e4m3fn>, sched_exec>(
+          par_out, par_scales.span(), par_deq_view, exec)),
+      error_code::invalid_scale);
+}
+
+async::generator<async::batch<per_row_scale<e4m3fn>>> yield_test_batches(
+    std::size_t count, std::size_t rows, std::size_t columns,
+    std::atomic<std::size_t>& yielded) {
+  for (std::size_t i = 0; i < count; ++i) {
+    yielded.fetch_add(1, std::memory_order_relaxed);
+    co_yield make_batch<per_row_scale<e4m3fn>>(rows, columns, 42U);
+  }
+}
+
+TILECPP_TEST(streaming_generator_bounds_in_flight_and_matches_reference) {
+  using policy = per_row_scale<e4m3fn>;
+  constexpr std::size_t total_batches = 6;
+  constexpr std::size_t rows = 16;
+  constexpr std::size_t columns = 64;
+
+  const auto expected = reference_quantize<policy, tilecpp::scalar_backend>(
+      make_batch<policy>(rows, columns, 42U));
+
+  for (const auto mode : {async::run_mode::sequential, async::run_mode::sender,
+                          async::run_mode::coroutine}) {
+    async::thread_pool pool(3);
+    std::atomic<std::size_t> yielded{0};
+    auto stream = yield_test_batches(total_batches, rows, columns, yielded);
+
+    async::execution_options opts;
+    opts.workers = 3;
+    opts.unit_size = 4;
+    opts.max_batches_in_flight = 2;
+
+    std::size_t consumed = 0;
+    const auto summary = async::run_streaming_batches<policy>(
+        pool, std::move(stream),
+        [&](std::size_t /*index*/, async::batch_outcome outcome) {
+          CHECK(outcome.is_delivered());
+          tilecpp_async_test::check_matches_reference(outcome, expected,
+                                                      "streaming batch");
+          ++consumed;
+        },
+        opts, mode);
+
+    CHECK(summary.batches_processed == total_batches);
+    CHECK(summary.delivered == total_batches);
+    CHECK(summary.failed == 0U);
+    CHECK(summary.stopped == 0U);
+    CHECK(summary.peak_in_flight <= opts.max_batches_in_flight);
+    CHECK(yielded.load() == total_batches);
+    CHECK(consumed == total_batches);
+  }
+}
+
 }  // namespace

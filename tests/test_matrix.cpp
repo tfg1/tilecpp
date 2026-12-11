@@ -1,9 +1,12 @@
+#include <array>
 #include <cstddef>
 #include <limits>
+#include <memory_resource>
 #include <span>
 #include <utility>
 
 #include "test_harness.hpp"
+#include "tilecpp/async/batch.hpp"
 #include "tilecpp/buffer.hpp"
 #include "tilecpp/matrix_view.hpp"
 
@@ -143,6 +146,85 @@ TILECPP_TEST(matrix_view_rejects_invalid_layouts) {
   CHECK_ERROR(
       (matrix_view<float>::create(storage.span(), max, 2, 2)),
       error_code::invalid_dimensions);
+}
+
+TILECPP_TEST(matrix_view_mdspan_and_layout_right) {
+  static_assert(tilecpp::contiguous_matrix_view<float>::is_always_exhaustive());
+  static_assert(!tilecpp::matrix_view<float>::is_always_exhaustive());
+  static_assert(sizeof(tilecpp::contiguous_matrix_view<float>) <
+                sizeof(tilecpp::matrix_view<float>));
+
+  owning_buffer<float> storage(6);
+  for (std::size_t i = 0; i < storage.size(); ++i) {
+    storage[i] = static_cast<float>(i + 1);
+  }
+  const auto contig =
+      CHECKED(tilecpp::contiguous_matrix_view<float>::create(storage.span(), 2,
+                                                             3))
+          .value();
+  CHECK((contig[0, 2] == 3.0F));
+  CHECK((contig[1, 1] == 5.0F));
+  CHECK(contig.flat_span().size() == 6U);
+  CHECK(contig.as_mdspan().extent(0) == 2U);
+  CHECK(contig.as_mdspan().extent(1) == 3U);
+
+  // Reject padded stride on contiguous layout_right view.
+  CHECK_ERROR(
+      (tilecpp::contiguous_matrix_view<float>::create(storage.span(), 2, 2, 3)),
+      error_code::invalid_stride);
+
+  // Implicit widening from layout_right -> layout_stride and mutable -> const.
+  const tilecpp::matrix_view<const float> widened = contig;
+  CHECK(widened.rows() == 2U);
+  CHECK(widened.columns() == 3U);
+  CHECK(widened.stride() == 3U);
+  CHECK((widened[1, 2] == 6.0F));
+
+  // Round-trip from raw C++23 std::mdspan.
+  std::mdspan<const float, std::dextents<std::size_t, 2>, std::layout_right>
+      raw(storage.data(), 2, 3);
+  const auto wrapped =
+      CHECKED(tilecpp::contiguous_matrix_view<const float>::from_mdspan(raw))
+          .value();
+  CHECK((wrapped[0, 1] == 2.0F));
+}
+
+TILECPP_TEST(buffer_pmr_and_for_overwrite) {
+  std::array<std::byte, 4096> stack_arena{};
+  std::pmr::monotonic_buffer_resource arena(
+      stack_arena.data(), stack_arena.size(), std::pmr::null_memory_resource());
+
+  owning_buffer<float> zeroed(16, &arena);
+  CHECK(zeroed.size() == 16U);
+  CHECK(zeroed.memory_resource() == &arena);
+  for (float v : zeroed) {
+    CHECK(v == 0.0F);
+  }
+
+  auto raw = owning_buffer<float>::for_overwrite(32, &arena);
+  CHECK(raw.size() == 32U);
+  CHECK(raw.memory_resource() == &arena);
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = static_cast<float>(i);
+  }
+  owning_buffer<float> moved = std::move(raw);
+  CHECK(raw.empty());
+  CHECK(moved.size() == 32U);
+  CHECK(moved[31] == 31.0F);
+
+  tilecpp::tensor_pool_resource pool;
+  const float* first_ptr = nullptr;
+  {
+    auto b = tilecpp::async::batch<>::create_for_overwrite(4, 32, &pool);
+    CHECK(b.has_value());
+    CHECK(b->rows() == 4U);
+    CHECK(b->columns() == 32U);
+    first_ptr = b->input().data();
+  }
+  // Re-allocating the same shape reuses the pooled slab (zero OS alloc).
+  auto b2 = tilecpp::async::batch<>::create_for_overwrite(4, 32, &pool);
+  CHECK(b2.has_value());
+  CHECK(b2->input().data() == first_ptr);
 }
 
 }  // namespace

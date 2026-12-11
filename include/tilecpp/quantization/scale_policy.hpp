@@ -31,6 +31,7 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace tilecpp {
 
@@ -52,6 +53,27 @@ template <class Policy>
 concept max_abs_scale_policy =
     requires { Policy::uses_max_abs_reduction; } &&
     (Policy::uses_max_abs_reduction);
+
+/// Refined concept for scaling policies that statically guarantee a finite,
+/// strictly positive scale (e.g. via `detail::scale_from_max_abs`).
+///
+/// Kernels can elide per-block runtime scale validation for models of this
+/// concept while keeping full `std::expected` validation for custom policies.
+template <class Policy, class NumericalPolicy>
+concept guaranteed_valid_scale_policy =
+    scale_policy<Policy, NumericalPolicy> &&
+    requires { typename std::bool_constant<Policy::guarantees_valid_scale>; } &&
+    Policy::guarantees_valid_scale;
+
+/// Refined concept for block scaling policies with a compile-time block extent
+/// (`per_block_scale<N, Extent>`).  Paired with `std::mdspan` + `layout_right`,
+/// this lets kernels flatten contiguous matrices into fixed-extent
+/// `std::span<T, Extent>` tiles with zero tail-branch overhead.
+template <class Policy>
+concept static_block_scale_policy =
+    requires {
+      { Policy::extent } -> std::convertible_to<std::size_t>;
+    } && (Policy::extent > 0);
 
 namespace detail {
 
@@ -110,6 +132,7 @@ template <class NumericalPolicy>
 struct per_row_scale {
   static constexpr std::string_view name = "per-row";
   static constexpr bool uses_max_abs_reduction = true;
+  static constexpr bool guarantees_valid_scale = true;
 
   [[nodiscard]] static constexpr std::size_t block_count(
       std::size_t columns) noexcept {
@@ -146,6 +169,7 @@ struct per_block_scale {
   static constexpr std::string_view name = "per-block";
   static constexpr std::size_t extent = BlockExtent;
   static constexpr bool uses_max_abs_reduction = true;
+  static constexpr bool guarantees_valid_scale = true;
 
   [[nodiscard]] static constexpr std::size_t block_count(
       std::size_t columns) noexcept {

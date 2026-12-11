@@ -21,6 +21,7 @@
 #include <expected>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,10 +48,14 @@ namespace detail {
 struct batch_storage {
   batch_storage(std::size_t rows_in, std::size_t columns_in,
                 std::size_t blocks_in, std::size_t elements,
-                std::size_t scale_count)
-      : input(elements),
-        output(elements),
-        scales(scale_count),
+                std::size_t scale_count,
+                std::pmr::memory_resource* resource = nullptr,
+                bool input_for_overwrite = false)
+      : input(input_for_overwrite
+                  ? owning_buffer<float>::for_overwrite(elements, resource)
+                  : owning_buffer<float>(elements, resource)),
+        output(owning_buffer<std::uint8_t>::for_overwrite(elements, resource)),
+        scales(owning_buffer<float>::for_overwrite(scale_count, resource)),
         rows(rows_in),
         columns(columns_in),
         blocks(blocks_in) {}
@@ -191,8 +196,26 @@ class batch {
   /// Empty shapes are valid and produce an empty batch that succeeds without
   /// scheduling work. Dimension overflow and an inconsistent scaling layout are
   /// reported through the normal error model.
-  [[nodiscard]] static result<batch> create(std::size_t rows,
-                                            std::size_t columns) {
+  [[nodiscard]] static result<batch> create(
+      std::size_t rows, std::size_t columns,
+      std::pmr::memory_resource* resource = nullptr) {
+    return create_impl(rows, columns, resource, /*input_for_overwrite=*/false);
+  }
+
+  /// Like `create()`, but leaves the FP32 input buffer uninitialized (C++20
+  /// `for_overwrite` semantics) when the caller will overwrite every element
+  /// before submission, optionally drawing storage from a
+  /// `std::pmr::memory_resource` pool.
+  [[nodiscard]] static result<batch> create_for_overwrite(
+      std::size_t rows, std::size_t columns,
+      std::pmr::memory_resource* resource = nullptr) {
+    return create_impl(rows, columns, resource, /*input_for_overwrite=*/true);
+  }
+
+ private:
+  [[nodiscard]] static result<batch> create_impl(
+      std::size_t rows, std::size_t columns,
+      std::pmr::memory_resource* resource, bool input_for_overwrite) {
     auto scale_count = tilecpp::detail::validate_scale_layout<ScalePolicy>(
         rows, columns, "batch::create");
     if (!scale_count) {
@@ -213,9 +236,12 @@ class batch {
 
     const std::size_t blocks = ScalePolicy::block_count(columns);
     auto storage = std::make_shared<detail::batch_storage>(
-        rows, columns, blocks, elements, *scale_count);
+        rows, columns, blocks, elements, *scale_count, resource,
+        input_for_overwrite);
     return batch{std::move(storage)};
   }
+
+ public:
 
   batch(const batch&) = delete;
   batch& operator=(const batch&) = delete;

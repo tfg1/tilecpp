@@ -327,18 +327,70 @@ void demonstrate_lifetime() {
   }
 }
 
+/// Section 5: Modern C++ extensions — std::mdspan layout_right, OCP e5m2,
+/// std::pmr tensor_pool_resource, and Fused SwiGLU + FP8 quantization.
+void demonstrate_modern_extensions() {
+  std::printf(
+      "\n[5] modern C++ extensions: mdspan, e5m2, std::pmr pool & fused SwiGLU\n");
+  constexpr std::size_t ext_rows = 4;
+  constexpr std::size_t ext_cols = 64;
+  tilecpp::tensor_pool_resource pool;
+
+  auto gate =
+      tilecpp::owning_buffer<float>::for_overwrite(ext_rows * ext_cols, &pool);
+  auto up =
+      tilecpp::owning_buffer<float>::for_overwrite(ext_rows * ext_cols, &pool);
+  for (std::size_t i = 0; i < ext_rows * ext_cols; ++i) {
+    gate[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.5F;
+    up[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.25F;
+  }
+
+  auto q_e5m2 = tilecpp::owning_buffer<std::uint8_t>::for_overwrite(
+      ext_rows * ext_cols, &pool);
+  auto sc_e5m2 =
+      tilecpp::owning_buffer<float>::for_overwrite(ext_rows * 2, &pool);
+  auto deq_e5m2 =
+      tilecpp::owning_buffer<float>::for_overwrite(ext_rows * ext_cols, &pool);
+
+  const auto gv = *tilecpp::contiguous_matrix_view<const float>::create(
+      gate.span(), ext_rows, ext_cols);
+  const auto uv = *tilecpp::contiguous_matrix_view<const float>::create(
+      up.span(), ext_rows, ext_cols);
+  const auto qv = *tilecpp::contiguous_matrix_view<std::uint8_t>::create(
+      q_e5m2.span(), ext_rows, ext_cols);
+  const auto dv = *tilecpp::contiguous_matrix_view<float>::create(
+      deq_e5m2.span(), ext_rows, ext_cols);
+
+  const auto fused_ok = tilecpp::fused_swiglu_quantize_rows<
+      tilecpp::e5m2, tilecpp::per_block_scale<tilecpp::e5m2, 32>,
+      tilecpp::vectorized_sequential>(gv, uv, qv, sc_e5m2.span());
+  check(fused_ok.has_value(), "fused SwiGLU + e5m2 per-block-32 succeeds");
+
+  const auto q_const =
+      *tilecpp::contiguous_matrix_view<const std::uint8_t>::create(
+          q_e5m2.span(), ext_rows, ext_cols);
+  const auto deq_ok = tilecpp::dequantize_rows<
+      tilecpp::e5m2, tilecpp::per_block_scale<tilecpp::e5m2, 32>,
+      tilecpp::vectorized_sequential>(q_const, sc_e5m2.span(), dv);
+  check(deq_ok.has_value(),
+        "hybrid consteval LUT + NEON e5m2 dequantize succeeds");
+  std::printf("    fused SwiGLU -> OCP e5m2 (per-block-32, std::pmr pool) "
+              "sample[0,0]=%.4f\n",
+              static_cast<double>(dv[0, 0]));
+}
+
 }  // namespace
 
 int main() {
   std::printf("TileCpp demonstration: execution, errors, cancellation, "
-              "lifetime\n");
-  std::printf("numerical policy: E4M3FN; scaling: per-row; backend: scalar "
-              "reference\n");
+              "lifetime & extensions\n");
+  std::printf("numerical policies: E4M3FN & E5M2; scaling: per-row & per-block\n");
 
   demonstrate_success();
   demonstrate_failure();
   demonstrate_cancellation();
   demonstrate_lifetime();
+  demonstrate_modern_extensions();
 
   std::printf("\n%d checks, %d failure(s)\n", checks, failures);
   if (failures != 0) {

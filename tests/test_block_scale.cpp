@@ -691,4 +691,63 @@ TILECPP_TEST(reference_quantizes_per_block_rows) {
   }
 }
 
+TILECPP_TEST(block_mdspan_layout_right_matches_layout_stride) {
+  constexpr std::size_t rows = 3;
+  constexpr std::size_t columns = 64;
+  constexpr std::size_t extent = 32;
+  constexpr std::size_t blocks = 2;
+
+  owning_buffer<float> input(rows * columns);
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.375F;
+  }
+
+  owning_buffer<std::uint8_t> bytes_stride(rows * columns);
+  owning_buffer<std::uint8_t> bytes_mdspan(rows * columns);
+  owning_buffer<float> scales_stride(rows * blocks);
+  owning_buffer<float> scales_mdspan(rows * blocks);
+  owning_buffer<float> deq_stride(rows * columns);
+  owning_buffer<float> deq_mdspan(rows * columns);
+
+  const auto in_stride =
+      make_view<const float>(input.span(), rows, columns, columns);
+  const auto out_stride =
+      make_view<std::uint8_t>(bytes_stride.span(), rows, columns, columns);
+  const auto rest_stride =
+      make_view<float>(deq_stride.span(), rows, columns, columns);
+
+  CHECKED((tilecpp::quantize_rows<e4m3fn, per_block_scale<e4m3fn, extent>,
+                                  tilecpp::vectorized_sequential>(
+      in_stride, out_stride, scales_stride.span())));
+  CHECKED((tilecpp::dequantize_rows<e4m3fn, per_block_scale<e4m3fn, extent>,
+                                    tilecpp::vectorized_sequential>(
+      out_stride, scales_stride.span(), rest_stride)));
+
+  // Direct C++23 std::mdspan<..., std::layout_right> invocation.
+  std::mdspan<const float, std::dextents<std::size_t, 2>, std::layout_right>
+      in_md(input.data(), rows, columns);
+  std::mdspan<std::uint8_t, std::dextents<std::size_t, 2>, std::layout_right>
+      out_md(bytes_mdspan.data(), rows, columns);
+  std::mdspan<const std::uint8_t, std::dextents<std::size_t, 2>,
+              std::layout_right>
+      out_md_const(bytes_mdspan.data(), rows, columns);
+  std::mdspan<float, std::dextents<std::size_t, 2>, std::layout_right> rest_md(
+      deq_mdspan.data(), rows, columns);
+
+  CHECKED((tilecpp::quantize_rows<e4m3fn, per_block_scale<e4m3fn, extent>,
+                                  tilecpp::vectorized_sequential>(
+      in_md, out_md, scales_mdspan.span())));
+  CHECKED((tilecpp::dequantize_rows<e4m3fn, per_block_scale<e4m3fn, extent>,
+                                    tilecpp::vectorized_sequential>(
+      out_md_const, scales_mdspan.span(), rest_md)));
+
+  for (std::size_t i = 0; i < rows * blocks; ++i) {
+    CHECK(to_bits(scales_stride[i]) == to_bits(scales_mdspan[i]));
+  }
+  for (std::size_t i = 0; i < rows * columns; ++i) {
+    CHECK(bytes_stride[i] == bytes_mdspan[i]);
+    CHECK(to_bits(deq_stride[i]) == to_bits(deq_mdspan[i]));
+  }
+}
+
 }  // namespace
